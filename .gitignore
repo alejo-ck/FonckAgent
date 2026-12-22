@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# FonckAgent local runtime data
+.fonck/
+
+# FonckAgent secrets (never commit credentials)
+.fonck/secrets/
