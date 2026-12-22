@@ -9,11 +9,9 @@ from fonck_agent import cli
 runner = CliRunner()
 
 
-def _isolate_llm_files(monkeypatch: pytest.MonkeyPatch, data_dir: Path) -> tuple[Path, Path]:
+def _llm_files(data_dir: Path) -> tuple[Path, Path]:
     llm_config_file = data_dir / "llm" / "config.json"
     llm_keys_file = data_dir / "secrets" / "llm_keys.json"
-    monkeypatch.setenv("FONCK_LLM_CONFIG_FILE", str(llm_config_file))
-    monkeypatch.setenv("FONCK_LLM_KEYS_FILE", str(llm_keys_file))
     return llm_config_file, llm_keys_file
 
 
@@ -65,9 +63,8 @@ def test_resume_command_passes_session_id(monkeypatch: pytest.MonkeyPatch) -> No
 def test_models_select_sets_active_provider_and_model(
     config_file: Path,
     data_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    llm_config_file, _ = _isolate_llm_files(monkeypatch, data_dir)
+    llm_config_file, _ = _llm_files(data_dir)
 
     result = runner.invoke(
         cli.app, ["models", "select", "deepseek-api", "deepseek-chat"]
@@ -91,9 +88,8 @@ def test_model_command_is_no_longer_available() -> None:
 def test_models_key_stores_api_key_with_restricted_permissions(
     config_file: Path,
     data_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _, llm_keys_file = _isolate_llm_files(monkeypatch, data_dir)
+    _, llm_keys_file = _llm_files(data_dir)
 
     result = runner.invoke(cli.app, ["models", "key", "deepseek-api", "secret-key"])
 
@@ -108,9 +104,8 @@ def test_models_key_stores_api_key_with_restricted_permissions(
 def test_models_key_prompts_when_key_is_omitted(
     config_file: Path,
     data_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _, llm_keys_file = _isolate_llm_files(monkeypatch, data_dir)
+    _, llm_keys_file = _llm_files(data_dir)
 
     result = runner.invoke(
         cli.app, ["models", "key", "deepseek-api"], input="prompted-key\n"
@@ -125,9 +120,8 @@ def test_models_key_prompts_when_key_is_omitted(
 def test_models_key_rejects_unknown_provider(
     config_file: Path,
     data_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _isolate_llm_files(monkeypatch, data_dir)
+    _llm_files(data_dir)
 
     result = runner.invoke(cli.app, ["models", "key", "unknown-provider", "secret-key"])
 

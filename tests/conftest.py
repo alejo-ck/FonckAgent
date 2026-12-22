@@ -3,6 +3,8 @@ from pathlib import Path
 
 import pytest
 
+from fonck_agent import config
+
 
 @pytest.fixture
 def workspace(tmp_path: Path) -> Path:
@@ -14,17 +16,13 @@ def workspace(tmp_path: Path) -> Path:
 @pytest.fixture
 def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "fonck-data"
-    monkeypatch.setenv("FONCK_DATA_DIR", str(path))
+    monkeypatch.setattr(config, "DEFAULT_DATA_DIR", str(path))
     return path
 
 
 @pytest.fixture
-def config_file(
-    tmp_path: Path,
-    workspace: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> Path:
-    path = tmp_path / "config.toml"
+def config_file(data_dir: Path, workspace: Path) -> Path:
+    path = data_dir / "config.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"trusted_roots = [{json.dumps(str(workspace))}]\n")
-    monkeypatch.setenv("FONCK_CONFIG_FILE", str(path))
     return path

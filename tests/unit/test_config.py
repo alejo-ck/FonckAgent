@@ -6,14 +6,6 @@ import pytest
 from fonck_agent.config import ConfigurationError, load_settings, save_llm_api_key
 
 
-def _environment(config_file: Path, data_dir: Path) -> dict[str, str]:
-    return {
-        "FONCK_CONFIG_FILE": str(config_file),
-        "FONCK_DATA_DIR": str(data_dir),
-        "FONCK_LLM_KEYS_FILE": str(data_dir / "secrets" / "llm_keys.json"),
-    }
-
-
 def _write_llm_keys(data_dir: Path) -> Path:
     path = data_dir / "secrets" / "llm_keys.json"
     path.parent.mkdir(parents=True)
@@ -27,10 +19,9 @@ def test_load_settings_reads_trusted_roots_and_defaults(
     data_dir: Path,
     workspace: Path,
 ) -> None:
-    env = _environment(config_file, data_dir)
     _write_llm_keys(data_dir)
 
-    settings = load_settings(env, workspace=workspace)
+    settings = load_settings(workspace=workspace)
 
     assert settings.api_key == "test-key"
     assert settings.model == "deepseek-flash"
@@ -48,7 +39,7 @@ def test_api_key_is_required_for_deepseek(
     workspace: Path,
 ) -> None:
     with pytest.raises(ConfigurationError, match="is required"):
-        load_settings(_environment(config_file, data_dir), workspace=workspace)
+        load_settings(workspace=workspace)
 
 
 def test_secret_file_permissions_are_enforced(
@@ -62,7 +53,7 @@ def test_secret_file_permissions_are_enforced(
     path.chmod(0o644)
 
     with pytest.raises(ConfigurationError, match="permissions"):
-        load_settings(_environment(config_file, data_dir), workspace=workspace)
+        load_settings(workspace=workspace)
 
 
 def test_invalid_json_secret_file_is_rejected(
@@ -76,7 +67,7 @@ def test_invalid_json_secret_file_is_rejected(
     path.chmod(0o600)
 
     with pytest.raises(ConfigurationError, match="Cannot read LLM secret file"):
-        load_settings(_environment(config_file, data_dir), workspace=workspace)
+        load_settings(workspace=workspace)
 
 
 def test_missing_deepseek_key_is_rejected(
@@ -90,31 +81,32 @@ def test_missing_deepseek_key_is_rejected(
     path.chmod(0o600)
 
     with pytest.raises(ConfigurationError, match="Secret file missing provider"):
-        load_settings(_environment(config_file, data_dir), workspace=workspace)
+        load_settings(workspace=workspace)
 
 
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("FONCK_REQUEST_TIMEOUT_SECONDS", "0"),
-        ("FONCK_MAX_RETRIES", "-1"),
-        ("FONCK_MAX_ITERATIONS", "invalid"),
-        ("FONCK_TOKEN_BUDGET", "0"),
-        ("FONCK_SHELL_OUTPUT_LIMIT_BYTES", "invalid"),
+        ("request_timeout_seconds", "0"),
+        ("max_retries", "-1"),
+        ("max_iterations", '"invalid"'),
+        ("token_budget", "0"),
+        ("shell_output_limit_bytes", '"invalid"'),
     ],
 )
-def test_invalid_numeric_settings_are_rejected(
+def test_invalid_settings_are_rejected(
     name: str,
     value: str,
     config_file: Path,
     data_dir: Path,
     workspace: Path,
 ) -> None:
-    env = _environment(config_file, data_dir)
-    env[name] = value
+    config_file.write_text(
+        f"trusted_roots = [{json.dumps(str(workspace))}]\n{name} = {value}\n"
+    )
 
     with pytest.raises(ConfigurationError, match=name):
-        load_settings(env, workspace=workspace, require_api_key=False)
+        load_settings(workspace=workspace, require_api_key=False)
 
 
 def test_malformed_config_is_rejected(
@@ -125,11 +117,37 @@ def test_malformed_config_is_rejected(
     config_file.write_text("trusted_roots = [\n")
 
     with pytest.raises(ConfigurationError, match="Cannot read configuration"):
-        load_settings(
-            _environment(config_file, data_dir),
-            workspace=workspace,
-            require_api_key=False,
+        load_settings(workspace=workspace, require_api_key=False)
+
+
+def test_file_config_overrides_limits(
+    config_file: Path,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    config_file.write_text(
+        "\n".join(
+            [
+                f"trusted_roots = [{json.dumps(str(workspace))}]",
+                "request_timeout_seconds = 15.5",
+                "max_retries = 0",
+                "max_iterations = 3",
+                "token_budget = 2048",
+                "shell_timeout_seconds = 10",
+                "shell_output_limit_bytes = 1024",
+            ]
         )
+        + "\n"
+    )
+
+    settings = load_settings(workspace=workspace, require_api_key=False)
+
+    assert settings.request_timeout_seconds == 15.5
+    assert settings.max_retries == 0
+    assert settings.max_iterations == 3
+    assert settings.token_budget == 2048
+    assert settings.shell_timeout_seconds == 10
+    assert settings.shell_output_limit_bytes == 1024
 
 
 def test_load_settings_uses_llm_config_provider_and_model(
@@ -137,7 +155,6 @@ def test_load_settings_uses_llm_config_provider_and_model(
     data_dir: Path,
     workspace: Path,
 ) -> None:
-    env = _environment(config_file, data_dir)
     path = data_dir / "secrets" / "llm_keys.json"
     path.parent.mkdir(parents=True)
     path.write_text(
@@ -167,9 +184,7 @@ def test_load_settings_uses_llm_config_provider_and_model(
             }
         )
     )
-    env["FONCK_LLM_CONFIG_FILE"] = str(llm_config_file)
-
-    settings = load_settings(env, workspace=workspace)
+    settings = load_settings(workspace=workspace)
 
     assert settings.provider == "openai"
     assert settings.model == "gpt-4o"
@@ -182,47 +197,13 @@ def test_load_settings_falls_back_to_defaults_without_config_file(
     data_dir: Path,
     workspace: Path,
 ) -> None:
-    env = _environment(config_file, data_dir)
     _write_llm_keys(data_dir)
 
-    settings = load_settings(env, workspace=workspace)
+    settings = load_settings(workspace=workspace)
 
     assert settings.provider == "deepseek-api"
     assert settings.model == "deepseek-flash"
     assert settings.base_url == "https://api.deepseek.com"
-
-
-def test_env_base_url_overrides_llm_config(
-    config_file: Path,
-    data_dir: Path,
-    workspace: Path,
-) -> None:
-    env = _environment(config_file, data_dir)
-    _write_llm_keys(data_dir)
-    llm_config_file = data_dir / "llm" / "config.json"
-    llm_config_file.parent.mkdir(parents=True)
-    llm_config_file.write_text(
-        json.dumps(
-            {
-                "providers": {
-                    "deepseek-api": {
-                        "base_url": "https://api.deepseek.com",
-                        "models": ["deepseek-flash"],
-                    }
-                },
-                "default_provider": "deepseek-api",
-                "default_model": "deepseek-flash",
-                "active_provider": "deepseek-api",
-                "active_model": "deepseek-flash",
-            }
-        )
-    )
-    env["FONCK_LLM_CONFIG_FILE"] = str(llm_config_file)
-    env["FONCK_DEEPSEEK_BASE_URL"] = "https://custom.deepseek.example.com"
-
-    settings = load_settings(env, workspace=workspace)
-
-    assert settings.base_url == "https://custom.deepseek.example.com"
 
 
 def test_save_llm_api_key_creates_secret_file_with_restricted_permissions(

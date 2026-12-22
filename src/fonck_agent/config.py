@@ -1,16 +1,18 @@
 import json
 import os
 import tomllib
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_MODEL = "deepseek-flash"
 DEFAULT_DATA_DIR = "~/.fonck"
-DEFAULT_CONFIG_FILE = "~/.fonck/config.toml"
-DEFAULT_LLM_CONFIG_FILE = "~/.fonck/llm/config.json"
-DEFAULT_LLM_KEYS_FILE = "~/.fonck/secrets/llm_keys.json"
 DEFAULT_TRUSTED_ROOT = "~/Workspace"
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
+DEFAULT_MAX_RETRIES = 2
+DEFAULT_MAX_ITERATIONS = 8
+DEFAULT_TOKEN_BUDGET = 100_000
+DEFAULT_SHELL_TIMEOUT_SECONDS = 60.0
+DEFAULT_SHELL_OUTPUT_LIMIT_BYTES = 65_536
 
 
 class ConfigurationError(ValueError):
@@ -72,25 +74,40 @@ class Settings:
         return self.data_dir / "sessions.db"
 
 
+@dataclass(frozen=True, slots=True)
+class FileConfig:
+    trusted_roots: tuple[Path, ...]
+    request_timeout_seconds: float
+    max_retries: int
+    max_iterations: int
+    token_budget: int
+    shell_timeout_seconds: float
+    shell_output_limit_bytes: int
+
+
+def default_data_dir() -> Path:
+    return Path(DEFAULT_DATA_DIR).expanduser().resolve()
+
+
 def load_settings(
-    environ: Mapping[str, str] | None = None,
     *,
     workspace: Path | None = None,
+    data_dir: Path | None = None,
     require_api_key: bool = True,
 ) -> Settings:
-    env = os.environ if environ is None else environ
-    config_file = _path_from_env(env, "FONCK_CONFIG_FILE", DEFAULT_CONFIG_FILE)
-    llm_config_file = _path_from_env(env, "FONCK_LLM_CONFIG_FILE", DEFAULT_LLM_CONFIG_FILE)
-    llm_keys_file = _path_from_env(env, "FONCK_LLM_KEYS_FILE", DEFAULT_LLM_KEYS_FILE)
-    trusted_roots = _load_trusted_roots(config_file)
+    resolved_data_dir = (data_dir or default_data_dir()).expanduser().resolve()
+    config_file = resolved_data_dir / "config.toml"
+    llm_config_file = resolved_data_dir / "llm" / "config.json"
+    llm_keys_file = resolved_data_dir / "secrets" / "llm_keys.json"
+    file_config = _load_file_config(config_file)
     llm_config = _load_llm_config(llm_config_file)
     provider, model = llm_config.resolve_model()
     provider_config = llm_config.provider_config(provider)
-    base_url = env.get("FONCK_DEEPSEEK_BASE_URL")
-    if base_url is None and provider_config is not None:
-        base_url = provider_config.base_url
-    if base_url is None:
-        base_url = "https://api.deepseek.com"
+    base_url = (
+        provider_config.base_url
+        if provider_config is not None
+        else "https://api.deepseek.com"
+    )
     api_key = _load_deepseek_api_key(llm_keys_file, provider) if require_api_key else None
     return Settings(
         api_key=api_key,
@@ -98,17 +115,17 @@ def load_settings(
         base_url=base_url,
         provider=provider,
         workspace=(workspace or Path.cwd()).expanduser().resolve(),
-        data_dir=_path_from_env(env, "FONCK_DATA_DIR", DEFAULT_DATA_DIR),
+        data_dir=resolved_data_dir,
         config_file=config_file,
         llm_config_file=llm_config_file,
         llm_keys_file=llm_keys_file,
-        trusted_roots=trusted_roots,
-        request_timeout_seconds=_positive_float(env, "FONCK_REQUEST_TIMEOUT_SECONDS", 60),
-        max_retries=_nonnegative_int(env, "FONCK_MAX_RETRIES", 2),
-        max_iterations=_positive_int(env, "FONCK_MAX_ITERATIONS", 8),
-        token_budget=_positive_int(env, "FONCK_TOKEN_BUDGET", 100_000),
-        shell_timeout_seconds=_positive_float(env, "FONCK_SHELL_TIMEOUT_SECONDS", 60),
-        shell_output_limit_bytes=_positive_int(env, "FONCK_SHELL_OUTPUT_LIMIT_BYTES", 65_536),
+        trusted_roots=file_config.trusted_roots,
+        request_timeout_seconds=file_config.request_timeout_seconds,
+        max_retries=file_config.max_retries,
+        max_iterations=file_config.max_iterations,
+        token_budget=file_config.token_budget,
+        shell_timeout_seconds=file_config.shell_timeout_seconds,
+        shell_output_limit_bytes=file_config.shell_output_limit_bytes,
     )
 
 
@@ -214,22 +231,45 @@ def save_llm_api_key(llm_keys_file: Path, provider: str, api_key: str) -> None:
         pass
 
 
-def _path_from_env(env: Mapping[str, str], name: str, default: str) -> Path:
-    return Path(env.get(name, default)).expanduser().resolve()
-
-
-def _load_trusted_roots(config_file: Path) -> tuple[Path, ...]:
+def _load_file_config(config_file: Path) -> FileConfig:
     if not config_file.exists():
-        return (Path(DEFAULT_TRUSTED_ROOT).expanduser().resolve(),)
-    try:
-        with config_file.open("rb") as stream:
-            config = tomllib.load(stream)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise ConfigurationError(f"Cannot read configuration: {config_file}") from exc
-    roots = config.get("trusted_roots", [DEFAULT_TRUSTED_ROOT])
+        data: dict[str, object] = {}
+    else:
+        try:
+            with config_file.open("rb") as stream:
+                data = tomllib.load(stream)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ConfigurationError(f"Cannot read configuration: {config_file}") from exc
+    roots = data.get("trusted_roots", [DEFAULT_TRUSTED_ROOT])
     if not isinstance(roots, list) or not all(isinstance(root, str) for root in roots):
         raise ConfigurationError("trusted_roots must be an array of directory strings")
-    return tuple(Path(root).expanduser().resolve() for root in roots)
+    return FileConfig(
+        trusted_roots=tuple(Path(root).expanduser().resolve() for root in roots),
+        request_timeout_seconds=_positive_float(
+            data.get("request_timeout_seconds", DEFAULT_REQUEST_TIMEOUT_SECONDS),
+            "request_timeout_seconds",
+        ),
+        max_retries=_nonnegative_int(
+            data.get("max_retries", DEFAULT_MAX_RETRIES),
+            "max_retries",
+        ),
+        max_iterations=_positive_int(
+            data.get("max_iterations", DEFAULT_MAX_ITERATIONS),
+            "max_iterations",
+        ),
+        token_budget=_positive_int(
+            data.get("token_budget", DEFAULT_TOKEN_BUDGET),
+            "token_budget",
+        ),
+        shell_timeout_seconds=_positive_float(
+            data.get("shell_timeout_seconds", DEFAULT_SHELL_TIMEOUT_SECONDS),
+            "shell_timeout_seconds",
+        ),
+        shell_output_limit_bytes=_positive_int(
+            data.get("shell_output_limit_bytes", DEFAULT_SHELL_OUTPUT_LIMIT_BYTES),
+            "shell_output_limit_bytes",
+        ),
+    )
 
 
 def _load_deepseek_api_key(llm_keys_file: Path, provider: str) -> str:
@@ -253,28 +293,24 @@ def _load_deepseek_api_key(llm_keys_file: Path, provider: str) -> str:
     return api_key
 
 
-def _positive_float(env: Mapping[str, str], name: str, default: float) -> float:
-    try:
-        value = float(env.get(name, default))
-    except ValueError as exc:
-        raise ConfigurationError(f"{name} must be a number") from exc
+def _positive_float(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigurationError(f"{name} must be a number")
     if value <= 0:
         raise ConfigurationError(f"{name} must be greater than zero")
-    return value
+    return float(value)
 
 
-def _positive_int(env: Mapping[str, str], name: str, default: int) -> int:
-    value = _nonnegative_int(env, name, default)
-    if value == 0:
+def _positive_int(value: object, name: str) -> int:
+    parsed = _nonnegative_int(value, name)
+    if parsed == 0:
         raise ConfigurationError(f"{name} must be greater than zero")
-    return value
+    return parsed
 
 
-def _nonnegative_int(env: Mapping[str, str], name: str, default: int) -> int:
-    try:
-        value = int(env.get(name, default))
-    except ValueError as exc:
-        raise ConfigurationError(f"{name} must be an integer") from exc
+def _nonnegative_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigurationError(f"{name} must be an integer")
     if value < 0:
         raise ConfigurationError(f"{name} must not be negative")
     return value

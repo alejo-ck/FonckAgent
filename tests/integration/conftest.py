@@ -1,13 +1,23 @@
-import os
-from pathlib import Path
-
 import pytest
+
+from fonck_agent.config import default_data_dir
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--run-deepseek",
+        action="store_true",
+        default=False,
+        help="Run opt-in live DeepSeek tests",
+    )
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
     if item.get_closest_marker("deepseek") is None:
         return
-    enabled = os.getenv("FONCK_RUN_DEEPSEEK_TESTS") == "1"
-    llm_keys_file = Path(os.getenv("FONCK_LLM_KEYS_FILE", "~/.fonck/secrets/llm_keys.json")).expanduser()
+    llm_keys_file = default_data_dir() / "secrets" / "llm_keys.json"
+    enabled = item.config.getoption("--run-deepseek")
     if not enabled or not llm_keys_file.is_file():
-        pytest.skip("DeepSeek tests require explicit opt-in and ~/.fonck/secrets/llm_keys.json")
+        pytest.skip(
+            "DeepSeek tests require --run-deepseek and ~/.fonck/secrets/llm_keys.json"
+        )

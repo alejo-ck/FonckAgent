@@ -113,9 +113,9 @@ Persisted state includes:
 - Shell requests, approval decisions, timing, exit status, bounded output, and errors
 - Token and cache usage
 
-Environment-variable values and provider credentials are not intentionally recorded. Commands and their output can still contain sensitive text supplied by the user or model, so protect the session database. Corrupt or unsupported databases produce an error and are not silently replaced.
+Provider credentials are not intentionally recorded. Commands and their output can still contain sensitive text supplied by the user or model, so protect the session database. Corrupt or unsupported databases produce an error and are not silently replaced.
 
-Set `FONCK_DATA_DIR` to change the data directory, `FONCK_CONFIG_FILE` for another configuration file, and `FONCK_LLM_KEYS_FILE` for another secret file. Tests always use temporary values for all three.
+All configuration lives under `~/.fonck`: `config.toml`, `llm/config.json`, `secrets/llm_keys.json`, and `sessions.db`. Tests always isolate themselves in temporary data directories.
 
 ## Provider limits and caching
 
@@ -128,11 +128,11 @@ Defaults:
 | Model/tool iterations per objective | 8 |
 | Token budget per objective | 100,000 |
 
-Retries use exponential backoff and respect `Retry-After`. Limits can be changed with `timeout`, `retries`, `iterations`, and `budget`.
+Retries use exponential backoff and respect `Retry-After`. Each limit can be set in `~/.fonck/config.toml` with `request_timeout_seconds`, `max_retries`, `max_iterations`, and `token_budget`.
 
 DeepSeek [Context Caching](https://api-docs.deepseek.com/guides/kv_cache/) is automatic. FonckAgent preserves append-only conversation prefixes and reports `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens` as cache hits and misses after responses. It does not cache generated responses locally. Cache hits are best-effort and are not guaranteed.
 
-Shell limits can be changed with `FONCK_SHELL_TIMEOUT_SECONDS` and `FONCK_SHELL_OUTPUT_LIMIT_BYTES`.
+Shell limits can be set in `~/.fonck/config.toml` with `shell_timeout_seconds` and `shell_output_limit_bytes`.
 
 ## Testing
 
@@ -151,7 +151,7 @@ uv run pytest -q tests/integration
 Run live DeepSeek integration tests only with an API key and explicit opt-in:
 
 ```bash
-FONCK_RUN_DEEPSEEK_TESTS=1 uv run pytest -q tests/integration -m deepseek
+uv run pytest --run-deepseek -q tests/integration -m deepseek
 ```
 
 The live tests use the configured model and temporary trusted workspaces. The deterministic integration workflow writes, compiles, tests, and runs a small Python program, then resumes its session without replaying shell results.
