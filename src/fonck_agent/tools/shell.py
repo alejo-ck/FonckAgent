@@ -15,7 +15,9 @@ from fonck_agent.sessions.repository import SQLiteSessionRepository
 SHELL_TOOL_DEFINITION = ToolDefinition(
     name="shell",
     description=(
-        "Run a shell command to create files, compile code, run tests, or execute scripts. "
+        "Run any shell command available to the user, including installed command-line "
+        "tools such as git, package managers, compilers, and test runners, to create "
+        "files, compile code, run tests, or execute scripts. "
         "Commands beneath configured trusted roots are automatically approved."
     ),
     parameters={

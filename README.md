@@ -99,6 +99,7 @@ If the file does not exist, the default is `~/Workspace`. Paths are expanded and
 - The default command timeout is 60 seconds.
 - At most 64 KiB each of stdout and stderr is retained, with truncation marked.
 - Commands can create code, compile, test, and run scripts.
+- Any command-line tool installed and available to your user account can be run via the shell tool, for example `git`, `python`, `uv`, compilers, linters, and test runners.
 
 **Trusted roots are an approval policy, not filesystem containment.** There is no OS sandbox in M1. A command launched in a trusted directory still has your user permissions and can access paths outside that directory. Only trust directories where you accept automatic command execution.
 
