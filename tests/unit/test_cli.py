@@ -15,6 +15,33 @@ def _llm_files(data_dir: Path) -> tuple[Path, Path]:
     return llm_config_file, llm_keys_file
 
 
+def _write_llm_config(data_dir: Path) -> Path:
+    llm_config_file, _ = _llm_files(data_dir)
+    llm_config_file.parent.mkdir(parents=True, exist_ok=True)
+    llm_config_file.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "deepseek-api": {
+                        "base_url": "https://api.deepseek.com",
+                        "models": ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"],
+                    }
+                },
+                "default_provider": "deepseek-api",
+                "default_model": "deepseek-flash",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return llm_config_file
+
+
+def _error_output(result: object) -> str:
+    output = getattr(result, "output", "") or ""
+    stderr = getattr(result, "stderr", "") or ""
+    return output + stderr
+
+
 def test_help_displays_cli_name() -> None:
     result = runner.invoke(cli.app, ["--help"])
 
@@ -64,7 +91,7 @@ def test_models_select_sets_active_provider_and_model(
     config_file: Path,
     data_dir: Path,
 ) -> None:
-    llm_config_file, _ = _llm_files(data_dir)
+    llm_config_file = _write_llm_config(data_dir)
 
     result = runner.invoke(
         cli.app, ["models", "select", "deepseek-api", "deepseek-chat"]
@@ -75,6 +102,143 @@ def test_models_select_sets_active_provider_and_model(
     data = json.loads(llm_config_file.read_text(encoding="utf-8"))
     assert data["active_provider"] == "deepseek-api"
     assert data["active_model"] == "deepseek-chat"
+
+
+def test_models_add_bootstraps_config_file_from_first_provider(
+    config_file: Path,
+    data_dir: Path,
+) -> None:
+    llm_config_file, _ = _llm_files(data_dir)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "models",
+            "add",
+            "deepseek-api",
+            "https://api.deepseek.com",
+            "deepseek-flash,deepseek-chat",
+        ],
+    )
+
+    assert result.exit_code == 0
+    data = json.loads(llm_config_file.read_text(encoding="utf-8"))
+    assert data == {
+        "providers": {
+            "deepseek-api": {
+                "base_url": "https://api.deepseek.com",
+                "models": ["deepseek-flash", "deepseek-chat"],
+            }
+        },
+        "default_provider": "deepseek-api",
+        "default_model": "deepseek-flash",
+    }
+
+
+def test_models_add_requires_a_model_for_the_first_provider(
+    config_file: Path,
+    data_dir: Path,
+) -> None:
+    llm_config_file, _ = _llm_files(data_dir)
+
+    result = runner.invoke(
+        cli.app, ["models", "add", "deepseek-api", "https://api.deepseek.com"]
+    )
+
+    assert result.exit_code != 0
+    assert "Provide at least one model" in _error_output(result)
+    assert not llm_config_file.exists()
+
+
+def test_models_add_second_provider_preserves_defaults(
+    config_file: Path,
+    data_dir: Path,
+) -> None:
+    llm_config_file, _ = _llm_files(data_dir)
+    assert (
+        runner.invoke(
+            cli.app,
+            ["models", "add", "deepseek-api", "https://api.deepseek.com", "deepseek-flash"],
+        ).exit_code
+        == 0
+    )
+
+    result = runner.invoke(
+        cli.app, ["models", "add", "openai", "https://api.openai.com/v1"]
+    )
+
+    assert result.exit_code == 0
+    data = json.loads(llm_config_file.read_text(encoding="utf-8"))
+    assert data["default_provider"] == "deepseek-api"
+    assert data["default_model"] == "deepseek-flash"
+    assert set(data["providers"]) == {"deepseek-api", "openai"}
+    assert data["providers"]["openai"] == {
+        "base_url": "https://api.openai.com/v1",
+        "models": [],
+    }
+
+
+def test_models_edit_updates_provider_positional_arguments(
+    config_file: Path,
+    data_dir: Path,
+) -> None:
+    llm_config_file = _write_llm_config(data_dir)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "models",
+            "edit",
+            "deepseek-api",
+            "https://api.deepseek.com/v1",
+            "deepseek-chat,deepseek-reasoner",
+        ],
+    )
+
+    assert result.exit_code == 0
+    data = json.loads(llm_config_file.read_text(encoding="utf-8"))
+    assert data["providers"]["deepseek-api"] == {
+        "base_url": "https://api.deepseek.com/v1",
+        "models": ["deepseek-chat", "deepseek-reasoner"],
+    }
+
+
+def test_models_remove_clears_defaults_and_active_selection(
+    config_file: Path,
+    data_dir: Path,
+) -> None:
+    llm_config_file = _write_llm_config(data_dir)
+
+    result = runner.invoke(cli.app, ["models", "remove", "deepseek-api"])
+
+    assert result.exit_code == 0
+    data = json.loads(llm_config_file.read_text(encoding="utf-8"))
+    assert data["providers"] == {}
+    assert data["default_provider"] == ""
+    assert data["default_model"] == ""
+    assert "active_provider" not in data
+    assert "active_model" not in data
+
+
+def test_models_list_reports_missing_config_file(
+    data_dir: Path,
+) -> None:
+    result = runner.invoke(cli.app, ["models", "list"])
+
+    assert result.exit_code != 0
+    assert "LLM config file not found" in _error_output(result)
+    assert "fonck models add" in _error_output(result)
+
+
+def test_models_select_reports_missing_config_file(
+    data_dir: Path,
+) -> None:
+    result = runner.invoke(
+        cli.app, ["models", "select", "deepseek-api", "deepseek-flash"]
+    )
+
+    assert result.exit_code != 0
+    assert "LLM config file not found" in _error_output(result)
 
 
 def test_model_command_is_no_longer_available() -> None:
@@ -89,6 +253,7 @@ def test_models_key_stores_api_key_with_restricted_permissions(
     config_file: Path,
     data_dir: Path,
 ) -> None:
+    _write_llm_config(data_dir)
     _, llm_keys_file = _llm_files(data_dir)
 
     result = runner.invoke(cli.app, ["models", "key", "deepseek-api", "secret-key"])
@@ -105,6 +270,7 @@ def test_models_key_prompts_when_key_is_omitted(
     config_file: Path,
     data_dir: Path,
 ) -> None:
+    _write_llm_config(data_dir)
     _, llm_keys_file = _llm_files(data_dir)
 
     result = runner.invoke(
@@ -121,8 +287,9 @@ def test_models_key_rejects_unknown_provider(
     config_file: Path,
     data_dir: Path,
 ) -> None:
-    _llm_files(data_dir)
+    _write_llm_config(data_dir)
 
     result = runner.invoke(cli.app, ["models", "key", "unknown-provider", "secret-key"])
 
     assert result.exit_code != 0
+    assert "Unknown provider: unknown-provider" in _error_output(result)

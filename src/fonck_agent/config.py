@@ -4,7 +4,6 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-DEFAULT_MODEL = "deepseek-flash"
 DEFAULT_DATA_DIR = "~/.fonck"
 DEFAULT_TRUSTED_ROOT = "~/Workspace"
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
@@ -28,14 +27,20 @@ class LLMProviderConfig:
 @dataclass(frozen=True, slots=True)
 class LLMConfig:
     providers: dict[str, LLMProviderConfig] = field(default_factory=dict)
-    default_provider: str = "deepseek-api"
-    default_model: str = DEFAULT_MODEL
+    default_provider: str = ""
+    default_model: str = ""
     active_provider: str | None = None
     active_model: str | None = None
 
     def resolve_model(self) -> tuple[str, str]:
         provider = self.active_provider or self.default_provider
         model = self.active_model or self.default_model
+        if not provider or not model:
+            raise ConfigurationError(
+                "No LLM provider/model configured. "
+                "Run 'fonck models add PROVIDER BASE_URL MODEL' and "
+                "'fonck models select PROVIDER MODEL'."
+            )
         return provider, model
 
     def provider_config(self, provider: str) -> LLMProviderConfig | None:
@@ -89,6 +94,11 @@ def default_data_dir() -> Path:
     return Path(DEFAULT_DATA_DIR).expanduser().resolve()
 
 
+def llm_config_path(data_dir: Path | None = None) -> Path:
+    base_dir = (data_dir or default_data_dir()).expanduser().resolve()
+    return base_dir / "llm" / "config.json"
+
+
 def load_settings(
     *,
     workspace: Path | None = None,
@@ -97,17 +107,18 @@ def load_settings(
 ) -> Settings:
     resolved_data_dir = (data_dir or default_data_dir()).expanduser().resolve()
     config_file = resolved_data_dir / "config.toml"
-    llm_config_file = resolved_data_dir / "llm" / "config.json"
+    llm_config_file = llm_config_path(resolved_data_dir)
     llm_keys_file = resolved_data_dir / "secrets" / "llm_keys.json"
     file_config = _load_file_config(config_file)
-    llm_config = _load_llm_config(llm_config_file)
+    llm_config = load_llm_config(llm_config_file)
     provider, model = llm_config.resolve_model()
     provider_config = llm_config.provider_config(provider)
-    base_url = (
-        provider_config.base_url
-        if provider_config is not None
-        else "https://api.deepseek.com"
-    )
+    if provider_config is None:
+        raise ConfigurationError(
+            f"LLM provider {provider!r} is not configured in {llm_config_file}. "
+            "Configure it with 'fonck models add PROVIDER BASE_URL MODEL'."
+        )
+    base_url = provider_config.base_url
     api_key = _load_deepseek_api_key(llm_keys_file, provider) if require_api_key else None
     return Settings(
         api_key=api_key,
@@ -129,19 +140,11 @@ def load_settings(
     )
 
 
-def _load_llm_config(llm_config_file: Path) -> LLMConfig:
+def load_llm_config(llm_config_file: Path) -> LLMConfig:
     if not llm_config_file.is_file():
-        return LLMConfig(
-            providers={
-                "deepseek-api": LLMProviderConfig(
-                    base_url="https://api.deepseek.com",
-                    models=("deepseek-flash", "deepseek-chat", "deepseek-reasoner"),
-                )
-            },
-            default_provider="deepseek-api",
-            default_model="deepseek-flash",
-            active_provider="deepseek-api",
-            active_model="deepseek-flash",
+        raise ConfigurationError(
+            f"LLM config file not found: {llm_config_file}. "
+            "Configure a provider with 'fonck models add PROVIDER BASE_URL MODEL'."
         )
     try:
         with llm_config_file.open(encoding="utf-8") as stream:
@@ -150,27 +153,44 @@ def _load_llm_config(llm_config_file: Path) -> LLMConfig:
         raise ConfigurationError(f"Cannot read LLM config file: {llm_config_file}") from exc
     if not isinstance(data, dict):
         raise ConfigurationError("LLM config file must contain a JSON object")
-    providers: dict[str, LLMProviderConfig] = {}
-    raw_providers = data.get("providers", {})
+    return LLMConfig(
+        providers=_parse_llm_providers(data.get("providers")),
+        default_provider=_required_config_string(data, "default_provider"),
+        default_model=_required_config_string(data, "default_model"),
+        active_provider=_optional_config_string(data, "active_provider"),
+        active_model=_optional_config_string(data, "active_model"),
+    )
+
+
+def _parse_llm_providers(raw_providers: object) -> dict[str, LLMProviderConfig]:
     if not isinstance(raw_providers, dict):
         raise ConfigurationError("providers must be a JSON object")
+    providers: dict[str, LLMProviderConfig] = {}
     for name, raw_cfg in raw_providers.items():
         if not isinstance(raw_cfg, dict):
             raise ConfigurationError(f"Provider {name!r} must be a JSON object")
-        base_url = raw_cfg.get("base_url", "")
-        models = tuple(raw_cfg.get("models", ()))
+        base_url = raw_cfg.get("base_url")
+        models = raw_cfg.get("models", [])
         if not isinstance(base_url, str):
             raise ConfigurationError(f"Provider {name!r} base_url must be a string")
-        if not all(isinstance(m, str) for m in models):
-            raise ConfigurationError(f"Provider {name!r} models must be strings")
-        providers[name] = LLMProviderConfig(base_url=base_url, models=models)
-    return LLMConfig(
-        providers=providers,
-        default_provider=data.get("default_provider", "deepseek-api"),
-        default_model=data.get("default_model", DEFAULT_MODEL),
-        active_provider=data.get("active_provider"),
-        active_model=data.get("active_model"),
-    )
+        if not isinstance(models, list) or not all(isinstance(m, str) for m in models):
+            raise ConfigurationError(f"Provider {name!r} models must be a list of strings")
+        providers[name] = LLMProviderConfig(base_url=base_url, models=tuple(models))
+    return providers
+
+
+def _required_config_string(data: dict[str, object], name: str) -> str:
+    value = data.get(name)
+    if not isinstance(value, str):
+        raise ConfigurationError(f"LLM config file must define {name} as a string")
+    return value
+
+
+def _optional_config_string(data: dict[str, object], name: str) -> str | None:
+    value = data.get(name)
+    if value is not None and not isinstance(value, str):
+        raise ConfigurationError(f"LLM config file {name} must be a string")
+    return value
 
 
 def save_llm_config(llm_config: LLMConfig, llm_config_file: Path) -> None:

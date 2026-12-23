@@ -14,11 +14,32 @@ def _write_llm_keys(data_dir: Path) -> Path:
     return path
 
 
+def _write_llm_config(data_dir: Path) -> Path:
+    path = data_dir / "llm" / "config.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "deepseek-api": {
+                        "base_url": "https://api.deepseek.com",
+                        "models": ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"],
+                    }
+                },
+                "default_provider": "deepseek-api",
+                "default_model": "deepseek-flash",
+            }
+        )
+    )
+    return path
+
+
 def test_load_settings_reads_trusted_roots_and_defaults(
     config_file: Path,
     data_dir: Path,
     workspace: Path,
 ) -> None:
+    _write_llm_config(data_dir)
     _write_llm_keys(data_dir)
 
     settings = load_settings(workspace=workspace)
@@ -38,6 +59,8 @@ def test_api_key_is_required_for_deepseek(
     data_dir: Path,
     workspace: Path,
 ) -> None:
+    _write_llm_config(data_dir)
+
     with pytest.raises(ConfigurationError, match="is required"):
         load_settings(workspace=workspace)
 
@@ -47,6 +70,7 @@ def test_secret_file_permissions_are_enforced(
     data_dir: Path,
     workspace: Path,
 ) -> None:
+    _write_llm_config(data_dir)
     path = data_dir / "secrets" / "llm_keys.json"
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"deepseek": {"api_key": "test-key"}}))
@@ -61,6 +85,7 @@ def test_invalid_json_secret_file_is_rejected(
     data_dir: Path,
     workspace: Path,
 ) -> None:
+    _write_llm_config(data_dir)
     path = data_dir / "secrets" / "llm_keys.json"
     path.parent.mkdir(parents=True)
     path.write_text("{not valid json")
@@ -75,6 +100,7 @@ def test_missing_deepseek_key_is_rejected(
     data_dir: Path,
     workspace: Path,
 ) -> None:
+    _write_llm_config(data_dir)
     path = data_dir / "secrets" / "llm_keys.json"
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({}))
@@ -125,6 +151,7 @@ def test_file_config_overrides_limits(
     data_dir: Path,
     workspace: Path,
 ) -> None:
+    _write_llm_config(data_dir)
     config_file.write_text(
         "\n".join(
             [
@@ -192,18 +219,60 @@ def test_load_settings_uses_llm_config_provider_and_model(
     assert settings.api_key == "openai-key"
 
 
-def test_load_settings_falls_back_to_defaults_without_config_file(
+def test_load_settings_rejects_missing_llm_config_file(
     config_file: Path,
     data_dir: Path,
     workspace: Path,
 ) -> None:
     _write_llm_keys(data_dir)
 
-    settings = load_settings(workspace=workspace)
+    with pytest.raises(ConfigurationError, match="LLM config file not found"):
+        load_settings(workspace=workspace)
 
-    assert settings.provider == "deepseek-api"
-    assert settings.model == "deepseek-flash"
-    assert settings.base_url == "https://api.deepseek.com"
+
+def test_llm_config_requires_explicit_defaults(
+    config_file: Path,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    llm_config_file = data_dir / "llm" / "config.json"
+    llm_config_file.parent.mkdir(parents=True)
+    llm_config_file.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "deepseek-api": {
+                        "base_url": "https://api.deepseek.com",
+                        "models": ["deepseek-flash"],
+                    }
+                }
+            }
+        )
+    )
+
+    with pytest.raises(ConfigurationError, match="must define default_provider"):
+        load_settings(workspace=workspace, require_api_key=False)
+
+
+def test_llm_config_rejects_unconfigured_provider(
+    config_file: Path,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    llm_config_file = data_dir / "llm" / "config.json"
+    llm_config_file.parent.mkdir(parents=True)
+    llm_config_file.write_text(
+        json.dumps(
+            {
+                "providers": {},
+                "default_provider": "deepseek-api",
+                "default_model": "deepseek-flash",
+            }
+        )
+    )
+
+    with pytest.raises(ConfigurationError, match="is not configured"):
+        load_settings(workspace=workspace, require_api_key=False)
 
 
 def test_save_llm_api_key_creates_secret_file_with_restricted_permissions(

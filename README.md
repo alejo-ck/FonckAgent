@@ -24,6 +24,8 @@ fonck models key deepseek-api                                            # store
 fonck models select deepseek-api deepseek-flash                          # choose the active model
 ```
 
+There are no built-in provider or model defaults: `~/.fonck/llm/config.json` must exist and be configured by the user. Until `fonck models add` has been run, `fonck` and the `fonck models` commands fail with an error explaining how to configure the file. The first provider added becomes the default provider, with its first model as the default model.
+
 `fonck models key deepseek-api <API_KEY>` also accepts the key as an argument, but omitting it prompts with hidden input so the key is never recorded in shell history.
 
 After these commands you'll have:
@@ -159,6 +161,7 @@ The live tests use the configured model and temporary trusted workspaces. The de
 
 ## Troubleshooting
 
+- **LLM config file not found**: Run `fonck models add PROVIDER BASE_URL MODEL` (for example `fonck models add deepseek-api https://api.deepseek.com deepseek-flash`) to create `~/.fonck/llm/config.json`, then `fonck models select PROVIDER MODEL`.
 - **DeepSeek API key not found**: Run `fonck models key deepseek-api` to store the key in `~/.fonck/secrets/llm_keys.json` with `600` permissions.
 - **Authentication or rate-limit errors**: Check the key, account access, and provider status. Retry limits are configurable.
 - **Approval prompt appears unexpectedly**: Check the session workspace and resolved `trusted_roots` configuration.
