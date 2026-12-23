@@ -149,3 +149,12 @@ def test_invalid_tool_arguments_are_rejected() -> None:
 
     with pytest.raises(ModelProviderError, match="invalid tool arguments"):
         adapter.generate([ChatMessage(role="user", content="Run something")])
+
+
+def test_response_without_choices_is_rejected() -> None:
+    response = SimpleNamespace(choices=[], usage=None)
+    client, _ = _client([response])
+    adapter = DeepSeekAdapter(api_key="secret", client=client)
+
+    with pytest.raises(ModelProviderError, match="no completion choices"):
+        adapter.generate([ChatMessage(role="user", content="Hello")])

@@ -95,6 +95,8 @@ def _serialize_tool(tool: ToolDefinition) -> dict[str, Any]:
 
 
 def _parse_response(response: Any) -> ModelResponse:
+    if not response.choices:
+        raise ModelProviderError("DeepSeek returned no completion choices")
     choice = response.choices[0]
     message = choice.message
     tool_calls = tuple(_parse_tool_call(call) for call in message.tool_calls or [])
