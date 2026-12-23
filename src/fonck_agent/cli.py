@@ -5,6 +5,7 @@ import typer
 
 from fonck_agent.chat import ChatInterface, format_sessions
 from fonck_agent.config import (
+    DEFAULT_SKILL_ROOTS,
     ConfigurationError,
     LLMConfig,
     LLMProviderConfig,
@@ -23,7 +24,9 @@ from fonck_agent.sessions.repository import (
     SessionStorageError,
     SQLiteSessionRepository,
 )
+from fonck_agent.skills import SkillRegistry
 from fonck_agent.tools.shell import ShellTool
+from fonck_agent.ui import create_presenter
 
 app = typer.Typer(
     name="fonck",
@@ -41,6 +44,17 @@ class Runtime:
     settings: Settings
     repository: SQLiteSessionRepository
     orchestrator: AgentOrchestrator
+    skills: SkillRegistry
+
+
+def build_skill_registry(settings: Settings) -> SkillRegistry:
+    roots = [
+        *(Path(root).expanduser() for root in DEFAULT_SKILL_ROOTS),
+        *settings.skill_roots,
+        settings.data_dir / "skills",
+        settings.workspace / ".fonck" / "skills",
+    ]
+    return SkillRegistry(roots)
 
 
 def build_runtime(settings: Settings, model: ModelAdapter | None = None) -> Runtime:
@@ -60,14 +74,25 @@ def build_runtime(settings: Settings, model: ModelAdapter | None = None) -> Runt
         timeout_seconds=settings.shell_timeout_seconds,
         output_limit_bytes=settings.shell_output_limit_bytes,
     )
+    skills = build_skill_registry(settings)
     orchestrator = AgentOrchestrator(
         model=model,
         repository=repository,
         shell=shell,
         max_iterations=settings.max_iterations,
         token_budget=settings.token_budget,
+        context_limit_tokens=settings.context_limit_tokens,
+        auto_compaction=settings.auto_compaction,
+        compaction_threshold_percent=settings.compaction_threshold_percent,
+        compaction_keep_recent_messages=settings.compaction_keep_recent_messages,
+        skills=skills,
     )
-    return Runtime(settings=settings, repository=repository, orchestrator=orchestrator)
+    return Runtime(
+        settings=settings,
+        repository=repository,
+        orchestrator=orchestrator,
+        skills=skills,
+    )
 
 
 def _cli_error(message: str) -> typer.Exit:
@@ -106,14 +131,22 @@ def select_model(provider: str, model: str) -> None:
         raise _cli_error(str(exc)) from exc
 
 
+def _chat_interface(runtime: Runtime) -> ChatInterface:
+    settings = runtime.settings
+    return ChatInterface(
+        repository=runtime.repository,
+        orchestrator=runtime.orchestrator,
+        presenter=create_presenter(typer.echo),
+        model_label=f"{settings.provider}/{settings.model}",
+        skills=runtime.skills,
+    )
+
+
 def start_new_chat() -> None:
     try:
         runtime = build_runtime(load_settings())
         session = runtime.repository.create_session(runtime.settings.workspace)
-        ChatInterface(
-            repository=runtime.repository,
-            orchestrator=runtime.orchestrator,
-        ).run(session)
+        _chat_interface(runtime).run(session)
     except (ConfigurationError, SessionStorageError) as exc:
         raise _cli_error(str(exc)) from exc
 
@@ -131,10 +164,7 @@ def resume_chat(session_id: str) -> None:
     try:
         runtime = build_runtime(load_settings())
         session = runtime.repository.get_session(session_id)
-        ChatInterface(
-            repository=runtime.repository,
-            orchestrator=runtime.orchestrator,
-        ).run(session)
+        _chat_interface(runtime).run(session)
     except (ConfigurationError, SessionStorageError) as exc:
         raise _cli_error(str(exc)) from exc
 

@@ -12,6 +12,11 @@ DEFAULT_MAX_ITERATIONS = 8
 DEFAULT_TOKEN_BUDGET = 100_000
 DEFAULT_SHELL_TIMEOUT_SECONDS = 60.0
 DEFAULT_SHELL_OUTPUT_LIMIT_BYTES = 65_536
+DEFAULT_SKILL_ROOTS = ("~/.cline/skills", "~/.fonck/skills")
+DEFAULT_CONTEXT_LIMIT_TOKENS = 64_000
+DEFAULT_AUTO_COMPACTION = True
+DEFAULT_COMPACTION_THRESHOLD_PERCENT = 80
+DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES = 4
 
 
 class ConfigurationError(ValueError):
@@ -73,6 +78,11 @@ class Settings:
     token_budget: int
     shell_timeout_seconds: float
     shell_output_limit_bytes: int
+    skill_roots: tuple[Path, ...]
+    context_limit_tokens: int
+    auto_compaction: bool
+    compaction_threshold_percent: int
+    compaction_keep_recent_messages: int
 
     @property
     def database_path(self) -> Path:
@@ -88,6 +98,11 @@ class FileConfig:
     token_budget: int
     shell_timeout_seconds: float
     shell_output_limit_bytes: int
+    skill_roots: tuple[Path, ...]
+    context_limit_tokens: int
+    auto_compaction: bool
+    compaction_threshold_percent: int
+    compaction_keep_recent_messages: int
 
 
 def default_data_dir() -> Path:
@@ -137,6 +152,11 @@ def load_settings(
         token_budget=file_config.token_budget,
         shell_timeout_seconds=file_config.shell_timeout_seconds,
         shell_output_limit_bytes=file_config.shell_output_limit_bytes,
+        skill_roots=file_config.skill_roots,
+        context_limit_tokens=file_config.context_limit_tokens,
+        auto_compaction=file_config.auto_compaction,
+        compaction_threshold_percent=file_config.compaction_threshold_percent,
+        compaction_keep_recent_messages=file_config.compaction_keep_recent_messages,
     )
 
 
@@ -263,8 +283,12 @@ def _load_file_config(config_file: Path) -> FileConfig:
     roots = data.get("trusted_roots", [DEFAULT_TRUSTED_ROOT])
     if not isinstance(roots, list) or not all(isinstance(root, str) for root in roots):
         raise ConfigurationError("trusted_roots must be an array of directory strings")
+    skill_roots = data.get("skill_roots", [])
+    if not isinstance(skill_roots, list) or not all(isinstance(root, str) for root in skill_roots):
+        raise ConfigurationError("skill_roots must be an array of directory strings")
     return FileConfig(
         trusted_roots=tuple(Path(root).expanduser().resolve() for root in roots),
+        skill_roots=tuple(Path(root).expanduser().resolve() for root in skill_roots),
         request_timeout_seconds=_positive_float(
             data.get("request_timeout_seconds", DEFAULT_REQUEST_TIMEOUT_SECONDS),
             "request_timeout_seconds",
@@ -288,6 +312,28 @@ def _load_file_config(config_file: Path) -> FileConfig:
         shell_output_limit_bytes=_positive_int(
             data.get("shell_output_limit_bytes", DEFAULT_SHELL_OUTPUT_LIMIT_BYTES),
             "shell_output_limit_bytes",
+        ),
+        context_limit_tokens=_positive_int(
+            data.get("context_limit_tokens", DEFAULT_CONTEXT_LIMIT_TOKENS),
+            "context_limit_tokens",
+        ),
+        auto_compaction=_boolean(
+            data.get("auto_compaction", DEFAULT_AUTO_COMPACTION),
+            "auto_compaction",
+        ),
+        compaction_threshold_percent=_percent(
+            data.get(
+                "compaction_threshold_percent",
+                DEFAULT_COMPACTION_THRESHOLD_PERCENT,
+            ),
+            "compaction_threshold_percent",
+        ),
+        compaction_keep_recent_messages=_positive_int(
+            data.get(
+                "compaction_keep_recent_messages",
+                DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES,
+            ),
+            "compaction_keep_recent_messages",
         ),
     )
 
@@ -326,6 +372,19 @@ def _positive_int(value: object, name: str) -> int:
     if parsed == 0:
         raise ConfigurationError(f"{name} must be greater than zero")
     return parsed
+
+
+def _percent(value: object, name: str) -> int:
+    parsed = _nonnegative_int(value, name)
+    if not 1 <= parsed <= 100:
+        raise ConfigurationError(f"{name} must be between 1 and 100")
+    return parsed
+
+
+def _boolean(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigurationError(f"{name} must be a boolean")
+    return value
 
 
 def _nonnegative_int(value: object, name: str) -> int:

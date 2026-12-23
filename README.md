@@ -73,6 +73,10 @@ In-chat commands:
 | `/sessions` | List saved sessions |
 | `/resume SESSION_ID` | Switch to and resume a saved session |
 | `/models select PROVIDER MODEL` | Set the active LLM provider and model |
+| `/skills` | List discovered skills |
+| `/skills load NAME` | Load a skill into the conversation |
+| `/compact` | Compact conversation context now |
+| `/clear` | Start a new session in the same workspace (the old session stays resumable) |
 | `/help` | Show in-chat help |
 | `/exit` | Save and exit |
 
@@ -85,12 +89,92 @@ uv run fonck resume SESSION_ID
 
 An interrupted objective continues from its persisted next action. Resuming a completed session preserves its history and accepts another objective. `fonck sessions` does not require an API key.
 
+### Progress and status bar
+
+While an objective runs, chat prints progress lines such as:
+
+```text
+[iter 1/8] requesting deepseek-api/deepseek-flash…
+[iter 1/8] running shell: python -m pytest -q
+[iter 1/8] shell finished (exit 0, 0.42s)
+[iter 2/8] model response received (1840 tokens)
+```
+
+A one-line status summary is refreshed on every progress event and after each model response:
+
+```text
+session 6f1c… | deepseek-api/deepseek-flash | iter 2/8 | ctx 12,340/64,000 (19%) | objective 18,900/100,000 (19%) | session total 45,600
+```
+
+Fields: session id, active provider/model, current iteration (`N/M`), estimated context tokens against `context_limit_tokens` (same basis as compaction), objective tokens against `token_budget`, and cumulative session tokens. On a TTY, Rich updates the status line in place; when stdout is not a TTY (pipes, redirects, tests), each update prints the rendered status line once. Shell approval prompts temporarily suspend live rendering and restore it afterwards.
+
+### Exit session id
+
+On every exit path (`/exit`, EOF, Ctrl-C), chat prints the session id and a ready-to-copy resume command:
+
+```text
+Session: 6f1c9a7e-2b1a-4d8e-9a4e-3f2c1b0d9e11
+Resume with: fonck resume 6f1c9a7e-2b1a-4d8e-9a4e-3f2c1b0d9e11
+```
+
+## Skills
+
+FonckAgent loads Cline/Claude-compatible skills laid out as `<name>/SKILL.md`. Skill roots, in override order:
+
+- `~/.cline/skills` (existing skills such as `~/.cline/skills/spec-driven-development/` load directly)
+- `~/.fonck/skills`
+- Any extra directories listed in `skill_roots` in `~/.fonck/config.toml`
+- `~/.fonck/skills` under the configured data directory
+- `<workspace>/.fonck/skills` (same-name workspace skills override user skills)
+
+Each `SKILL.md` starts with a YAML front-matter block between `---` lines:
+
+```markdown
+---
+name: spec-driven-development
+description: Spec-driven development workflow for creating plans and executing tasks
+---
+
+# Instructions
+...
+```
+
+Only `name` and `description` are read; other front-matter keys such as `metadata`, `compatibility`, and `allowed-tools` are ignored. If `name` is missing it defaults to the directory name; if `description` is missing it defaults to the first non-empty body line.
+
+When skills are available, the system prompt lists them and the model can call the built-in `load_skill` tool (no shell approval required). The tool result contains the skill body and its absolute skill directory so relative references resolve. You can also list and load skills directly:
+
+| Command | Behavior |
+|---|---|
+| `/skills` | List discovered skills (`name - description`) |
+| `/skills load NAME` | Append the skill instructions to the conversation as a user message |
+| `/compact` | Summarize older messages now (manual context compaction) |
+
+Both `/skills load NAME` and the `load_skill` tool record a `skill.loaded` event (name and path). Skills are instructions only; no skill code is executed.
+
+## Context compaction
+
+Long conversations are compacted automatically before the context approaches the configured limit. Configure it in `~/.fonck/config.toml`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `context_limit_tokens` | `64000` | Model context window budget; set to match your model (for example `128000` for DeepSeek 128K-context models) |
+| `auto_compaction` | `true` | Compact automatically when the threshold is reached |
+| `compaction_threshold_percent` | `80` | Compact at this percentage of `context_limit_tokens` |
+| `compaction_keep_recent_messages` | `4` | Number of most recent messages kept verbatim |
+
+Context size is estimated from the latest model response usage (`prompt_tokens + completion_tokens`) plus a `len(text) // 4` estimate for messages appended since, falling back to a content estimate when no usage exists.
+
+When the threshold is reached before the next model request, the orchestrator asks the current model (with no tools) to summarize older messages. The initial system prompt and recent messages are preserved, tool-call/tool-result pairs are never split, and the summary is stored as a user message prefixed `Conversation summary (auto-compacted):`. A `context.compacted` event records the summary, replaced message count, before/after estimates, and usage. Compaction usage counts toward session and objective tokens but does not consume a model iteration.
+
+Use `/compact` to run the same compaction on demand. It refuses while an objective has a pending approval or tool. If compaction fails, the objective fails with `Context compaction failed: …`. Compaction requires a model call, so it also consumes tokens, and the summary is lossy by nature.
+
 ## Trusted roots and shell safety
 
 Configure trusted roots in `~/.fonck/config.toml`:
 
 ```toml
 trusted_roots = ["~/Workspace", "/another/directory/you/trust"]
+skill_roots = ["~/my-skills"]
 ```
 
 If the file does not exist, the default is `~/Workspace`. Paths are expanded and resolved before policy checks.
