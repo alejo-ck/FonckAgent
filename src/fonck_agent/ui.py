@@ -133,8 +133,6 @@ class RichPresenter:
 
     def resume(self) -> None:
         self._suspended = False
-        if self._latest is not None:
-            self.update_status(self._latest)
 
     def close(self) -> None:
         if self._live is not None:

@@ -159,6 +159,59 @@ def test_untrusted_denial_and_unknown_session_are_reported(
     assert "Session not found: missing" in output
     assert any(line.startswith("Command:") for line in output)
 
+def test_prompt_suspends_presenter_while_reading_input(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    events: list[object] = []
+
+    class RecordingPresenter:
+        def print(self, message: str) -> None:
+            events.append(("print", message))
+
+        def update_status(self, snapshot: object) -> None:
+            events.append("status")
+
+        def suspend(self) -> None:
+            events.append("suspend")
+
+        def resume(self) -> None:
+            events.append("resume")
+
+        def close(self) -> None:
+            events.append("close")
+
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    values = iter(["First objective", "/exit"])
+    prompts: list[str] = []
+
+    def input_fn(prompt: str) -> str:
+        prompts.append(prompt)
+        events.append(("input", prompt))
+        return next(values)
+
+    chat = ChatInterface(
+        repository=repository,
+        orchestrator=AgentOrchestrator(
+            model=FakeModelAdapter([ModelResponse(content="Done")]),
+            repository=repository,
+            shell=ShellTool(TrustedRootPolicy((workspace,))),
+        ),
+        input_fn=input_fn,
+        presenter=RecordingPresenter(),
+    )
+
+    chat.run(session)
+
+    assert prompts == ["fonck> ", "fonck> "]
+    prompt_starts = [index for index, event in enumerate(events) if event == "suspend"]
+    assert len(prompt_starts) == 2
+    for index in prompt_starts:
+        assert events[index + 1] == ("input", "fonck> ")
+        assert events[index + 2] == "resume"
+
+
 def test_provider_error_is_displayed_without_credentials(
     data_dir: Path,
     workspace: Path,

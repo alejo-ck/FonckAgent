@@ -64,11 +64,13 @@ class ChatInterface:
         self._activate(session)
         try:
             while self.session is not None:
+                self.presenter.suspend()
                 try:
                     text = self.input_fn("fonck> ").strip()
                 except (EOFError, KeyboardInterrupt):
                     self.presenter.print("")
                     break
+                self.presenter.resume()
                 if not text:
                     continue
                 if text.startswith("/"):

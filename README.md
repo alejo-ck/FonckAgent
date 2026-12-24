@@ -106,7 +106,7 @@ A one-line status summary is refreshed on every progress event and after each mo
 session 6f1c… | deepseek-api/deepseek-flash | iter 2/8 | ctx 12,340/64,000 (19%) | objective 18,900/100,000 (19%) | session total 45,600
 ```
 
-Fields: session id, active provider/model, current iteration (`N/M`), estimated context tokens against `context_limit_tokens` (same basis as compaction), objective tokens against `token_budget`, and cumulative session tokens. On a TTY, Rich updates the status line in place; when stdout is not a TTY (pipes, redirects, tests), each update prints the rendered status line once. Shell approval prompts temporarily suspend live rendering and restore it afterwards.
+Fields: session id, active provider/model, current iteration (`N/M`), estimated context tokens against `context_limit_tokens` (same basis as compaction), objective tokens against `token_budget`, and cumulative session tokens. On a TTY, Rich updates the status line in place while an objective runs; while waiting for input it leaves the latest status line directly above the `fonck>` prompt (live rendering is suspended before reading input so typing is never overwritten). Shell approval prompts also suspend live rendering and restore it afterwards. When stdout is not a TTY (pipes, redirects, tests), each update prints the rendered status line once.
 
 ### Exit session id
 

@@ -5,6 +5,7 @@ import pytest
 from fonck_agent.orchestrator import ProgressEvent
 from fonck_agent.ui import (
     PlainPresenter,
+    RichPresenter,
     StatusSnapshot,
     create_presenter,
     format_progress,
@@ -105,3 +106,64 @@ def test_create_presenter_falls_back_to_plain_when_not_a_tty() -> None:
     assert isinstance(presenter, PlainPresenter)
     presenter.print("plain")
     assert messages == ["plain"]
+
+
+def test_rich_presenter_suspends_live_and_resumes_only_on_next_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fonck_agent import ui
+
+    lives: list[object] = []
+
+    class FakeLive:
+        def __init__(self, renderable: object, *, console: object, transient: bool) -> None:
+            self.console = console
+            self.renderable = renderable
+            self.started = False
+            self.stopped = False
+            self.updates: list[object] = []
+            lives.append(self)
+
+        def start(self) -> None:
+            self.started = True
+
+        def update(self, renderable: object, refresh: bool = False) -> None:
+            self.renderable = renderable
+            self.updates.append(renderable)
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    monkeypatch.setattr(ui, "Live", FakeLive)
+    later = StatusSnapshot(
+        session_id="session-123",
+        model_label="deepseek-api/deepseek-flash",
+        iteration=3,
+        max_iterations=8,
+        objective_tokens=20_000,
+        token_budget=100_000,
+        context_tokens=13_000,
+        context_limit_tokens=64_000,
+        session_tokens=46_000,
+    )
+    presenter = RichPresenter(io.StringIO())
+
+    presenter.update_status(_snapshot())
+    assert len(lives) == 1
+    first = lives[0]
+    assert first.started is True
+    assert first.renderable.plain == render_status(_snapshot())
+
+    presenter.suspend()
+    assert first.stopped is True
+    presenter.update_status(later)
+    assert len(lives) == 1
+
+    presenter.resume()
+    assert len(lives) == 1
+
+    presenter.update_status(later)
+    assert len(lives) == 2
+    second = lives[1]
+    assert second.started is True
+    assert second.renderable.plain == render_status(later)
