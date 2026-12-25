@@ -74,8 +74,7 @@ In-chat commands:
 | `/resume SESSION_ID` | Switch to and resume a saved session |
 | `/models select PROVIDER MODEL` | Set the active LLM provider and model |
 | `/skills` | List discovered skills |
-| `/skills load NAME` | Load a skill by name into the conversation |
-| `/load-skill` | Open an interactive selector and load the chosen skill, whose instructions then become binding |
+| `/load-skill` | Open an interactive selector and immediately start applying the chosen skill, whose instructions then become binding |
 | `/compact` | Compact conversation context now |
 | `/clear` | Start a new session in the same workspace (the old session stays resumable) |
 | `/help` | Show in-chat help |
@@ -162,8 +161,7 @@ When skills are available, the system prompt lists them and the model can call t
 | Command | Behavior |
 |---|---|
 | `/skills` | List discovered skills, marking the active one with `(active)` |
-| `/skills load NAME` | Append a skill's instructions to the conversation as a user message and make it the active skill |
-| `/load-skill` | Open an interactive selector, choose a skill, and load it (its instructions become binding) |
+| `/load-skill` | Open an interactive selector, choose a skill, and start applying it (its instructions become binding) |
 | `/compact` | Summarize older messages now (manual context compaction) |
 
 ### Active skill
@@ -172,9 +170,18 @@ A loaded skill becomes the session's active skill. Its instructions are injected
 
 - Loading another skill replaces the active one (last load wins).
 - `/clear` starts a new session with no active skill; the previous session keeps its own active skill when resumed.
-- The `load_skill` tool result also states that the skill is now binding, and `/skills load NAME` plus `/load-skill` print an `Active skill: <name> (binding until another skill is loaded or /clear)` confirmation.
+- The `load_skill` tool result also states that the skill is now binding, and `/load-skill` prints an `Active skill: <name> (binding until another skill is loaded or /clear)` confirmation.
 
-In the terminal, `/load-skill` opens a selector: use Up/Down to highlight a skill and Enter to load it, type a number for quick selection, or press Ctrl+C to cancel. In non-interactive mode it falls back to a numbered prompt. `/skills load NAME`, `/load-skill`, and the `load_skill` tool record a `skill.loaded` event (name and path). Skills are instructions only; no skill code is executed.
+In the terminal, `/load-skill` opens a selector: use Up/Down to highlight a skill and Enter to load it, type a number for quick selection, or press Ctrl+C to cancel. In non-interactive mode it falls back to a numbered prompt. `/load-skill` and the `load_skill` tool record a `skill.loaded` event (name and path).
+
+### Starting a skill right away
+
+A successful `/load-skill` does not stop at loading: it immediately submits an objective that tells the agent to begin applying the skill now, so the next thing you see is the skill in action. What "applying it" means is the skill's business — a skill that asks which command to run asks you itself, as part of working.
+
+- A cancelled selection, an unknown skill name, or an unavailable skill registry starts nothing.
+- The follow-on objective is an ordinary objective: it appears in `session.objectives`, counts toward the iteration and token budgets, and is preserved by `fonck resume`.
+- Prompts you typed while a previous objective was running are replayed after it, in order.
+- Skills are instructions only; no skill code is executed.
 
 ## Context compaction
 

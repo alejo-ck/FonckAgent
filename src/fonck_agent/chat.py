@@ -31,13 +31,19 @@ from fonck_agent.ui import (
 InputFunction = Callable[[str], str]
 OutputFunction = Callable[[str], None]
 
+SKILL_EXECUTION_PROMPT = (
+    'The skill "{name}" is loaded and binding. Begin applying it now: start with whatever '
+    "it instructs you to do first, without waiting for further input from the developer. "
+    "If the skill needs information from the developer, ask for it as part of carrying out "
+    "the skill. Do not restate the skill's instructions back to the developer."
+)
+
 HELP_TEXT = """Commands:
   /sessions             List saved sessions
   /resume SESSION_ID    Resume a saved session
   /models select PROVIDER MODEL  Select the active LLM provider and model
   /skills               List available skills
-  /skills load NAME     Load a skill into the conversation
-  /load-skill           Select and load a skill (its instructions become binding)
+  /load-skill           Select a skill and start applying it (its instructions become binding)
   /compact              Compact conversation context now
   /clear                Start a new session (old session stays resumable)
   /help                 Show this help
@@ -162,14 +168,10 @@ class ChatInterface:
         if self.skills is None:
             self.presenter.print("Error: Skills are not configured.")
             return
-        if not argument:
-            self._list_skills()
+        if argument:
+            self.presenter.print("Error: Usage: /skills")
             return
-        action, _, name = argument.partition(" ")
-        if action != "load" or not name.strip():
-            self.presenter.print("Error: Usage: /skills [load NAME]")
-            return
-        self._load_skill(name.strip())
+        self._list_skills()
 
     def _handle_load_skill(self, argument: str) -> None:
         if argument:
@@ -256,13 +258,13 @@ class ChatInterface:
         active = self.orchestrator.active_skill(self.session)
         return active.name if active is not None else None
 
-    def _load_skill(self, name: str) -> None:
+    def _load_skill(self, name: str) -> Skill | None:
         assert self.skills is not None and self.session is not None
         try:
             skill = self.skills.get(name)
         except SkillError as exc:
             self.presenter.print(f"Error: {exc}")
-            return
+            return None
         content = (
             f'Skill "{skill.name}" loaded. Skill directory: {skill.directory}\n'
             "These instructions are now active and binding for the remainder of this session.\n"
@@ -278,13 +280,22 @@ class ChatInterface:
         except SessionStorageError as exc:
             self.session.messages.pop()
             self.presenter.print(f"Error: {exc}")
-            return
+            return None
         self.presenter.print(f'Skill "{skill.name}" loaded from {skill.directory}')
         self.presenter.print(
             f"{ACTIVE_SKILL_HEADER} {skill.name} "
             "(binding until another skill is loaded or /clear)"
         )
         self._update_status()
+        self._start_skill_execution(skill)
+        return skill
+
+    def _start_skill_execution(self, skill: Skill) -> None:
+        objective = SKILL_EXECUTION_PROMPT.format(name=skill.name)
+        if self._console is not None:
+            self._start_interactive_worker(objective)
+            return
+        self._run_objective(objective)
 
     def _handle_command(self, text: str) -> bool:
         command, _, argument = text.partition(" ")
