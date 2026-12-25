@@ -76,7 +76,7 @@ def test_new_chat_objective_sessions_help_and_exit(data_dir: Path, workspace: Pa
     assert "/resume SESSION_ID" in rendered
     assert "/clear" in rendered
     assert "/skills" in rendered
-    assert "/load-skill" in rendered
+    assert "Select and load a skill (its instructions become binding)" in rendered
     assert "/compact" in rendered
     assert session.status.value == "completed"
 
@@ -525,15 +525,50 @@ def test_skills_load_appends_skill_message_and_sends_it_to_model(
         "name": "demo",
         "path": str(skill_dir / "SKILL.md"),
     }
+    assert "Active skill: demo (binding until another skill is loaded or /clear)" in output
     skill_message = session.messages[1]
     assert skill_message.role == "user"
     assert f'Skill "demo" loaded. Skill directory: {skill_dir}' in (skill_message.content or "")
+    assert (
+        "These instructions are now active and binding for the remainder of this session."
+        in (skill_message.content or "")
+    )
     assert "Use the demo workflow." in (skill_message.content or "")
     assert any(
         (message.content or "").startswith('Skill "demo" loaded.')
         for message in adapter.requests[0][0]
     )
     assert session.messages[-2].content == "Use the skill"
+
+
+@pytest.mark.parametrize(
+    ("commands", "active_skill"),
+    [
+        pytest.param(["/skills", "/exit"], None, id="no-skill-loaded"),
+        pytest.param(["/skills load demo", "/skills", "/exit"], "demo", id="skill-loaded"),
+    ],
+)
+def test_skills_command_marks_only_the_active_skill(
+    commands: list[str],
+    active_skill: str | None,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    _skill_registry(workspace / "skills", name="alpha")
+    registry = _skill_registry(workspace / "skills")
+    chat, output = _interface(repository, workspace, [], commands, skills=registry)
+
+    chat.run(session)
+
+    assert "alpha - Demo skill" in output
+    if active_skill is None:
+        assert "demo - Demo skill" in output
+        assert not any("(active)" in line for line in output)
+    else:
+        assert f"{active_skill} (active) - Demo skill" in output
+        assert "alpha (active) - Demo skill" not in output
 
 
 def test_load_skill_command_prompts_for_numbered_skill(
@@ -573,6 +608,7 @@ def test_load_skill_command_prompts_for_numbered_skill(
     assert "Select a skill by number (1-2, or 0 to cancel):" in prompts
     skill_dir = (workspace / "skills" / "demo").resolve()
     assert f'Skill "demo" loaded from {skill_dir}' in output
+    assert "Active skill: demo (binding until another skill is loaded or /clear)" in output
     skill_events = [event for event in session.events if event.kind == "skill.loaded"]
     assert len(skill_events) == 1
     assert skill_events[0].payload == {
@@ -580,6 +616,10 @@ def test_load_skill_command_prompts_for_numbered_skill(
         "path": str(skill_dir / "SKILL.md"),
     }
     assert 'Skill "demo" loaded.' in (session.messages[1].content or "")
+    assert (
+        "These instructions are now active and binding for the remainder of this session."
+        in (session.messages[1].content or "")
+    )
     assert "Use the demo workflow." in (session.messages[1].content or "")
     assert session.messages[-2].content == "Use the skill"
 
@@ -839,6 +879,9 @@ def test_auto_compaction_renders_progress_and_status_updates(
     assert "Done after auto compaction" in output
 
 
+MULTILINE_PROMPT = "Second objective\nwith a newline"
+
+
 class _BlockingAdapter:
     def __init__(self) -> None:
         self.started = threading.Event()
@@ -972,6 +1015,29 @@ class _CancelQueueConsole(_QueueConsole):
         return []
 
 
+class _MultilineQueueConsole(_QueueConsole):
+    def poll(self, timeout: float) -> list[ConsoleAction]:
+        if self.step == 0:
+            self.step = 1
+            return [ConsoleAction("submit", "First objective")]
+        if self.step == 1:
+            assert self.adapter.started.wait(timeout=2)
+            self.step = 2
+            return [ConsoleAction("submit", MULTILINE_PROMPT)]
+        if self.step == 2:
+            self.step = 3
+            return []
+        if self.step == 3:
+            assert self.queued_counts[-1] == 1
+            self.step = 4
+            self.adapter.release.set()
+            return []
+        if self._idle_completed(objectives=2):
+            self.step = 5
+            return [ConsoleAction("exit")]
+        return []
+
+
 class _ApprovalConsole(_QueueConsole):
     def poll(self, timeout: float) -> list[ConsoleAction]:
         if self.step == 0:
@@ -1028,6 +1094,25 @@ def test_interactive_mode_queues_and_runs_multiple_prompts_in_order(
     assert console.queued_counts[-1] == 0
     assert console.busy_states[0] is True
     assert console.busy_states[-1] is False
+    assert console.closed is True
+
+
+def test_interactive_mode_queues_a_multiline_prompt_as_one_entry(
+    data_dir: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    adapter = _BlockingAdapter()
+    chat, console, session = _interactive_chat(
+        repository, data_dir, adapter, _MultilineQueueConsole
+    )
+
+    chat.run(session)
+
+    assert session.objectives == ["First objective", MULTILINE_PROMPT]
+    assert any(
+        f"Queued (1): {MULTILINE_PROMPT}" in line for line in console.messages
+    )
+    assert console.queued_counts[-1] == 0
     assert console.closed is True
 
 

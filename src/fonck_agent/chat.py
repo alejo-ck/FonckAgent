@@ -7,6 +7,7 @@ import typer
 
 from fonck_agent.models.base import ChatMessage
 from fonck_agent.orchestrator import (
+    ACTIVE_SKILL_HEADER,
     AgentOrchestrator,
     OrchestrationError,
     ProgressEvent,
@@ -36,7 +37,7 @@ HELP_TEXT = """Commands:
   /models select PROVIDER MODEL  Select the active LLM provider and model
   /skills               List available skills
   /skills load NAME     Load a skill into the conversation
-  /load-skill           Select and load a skill interactively
+  /load-skill           Select and load a skill (its instructions become binding)
   /compact              Compact conversation context now
   /clear                Start a new session (old session stays resumable)
   /help                 Show this help
@@ -244,8 +245,16 @@ class ChatInterface:
             roots = ", ".join(str(root) for root in self.skills.roots)
             self.presenter.print(f"Searched: {roots}")
             return
+        active_name = self._active_skill_name()
         for skill in skills:
-            self.presenter.print_skill(skill.name, skill.description)
+            label = f"{skill.name} (active)" if skill.name == active_name else skill.name
+            self.presenter.print_skill(label, skill.description)
+
+    def _active_skill_name(self) -> str | None:
+        if self.session is None:
+            return None
+        active = self.orchestrator.active_skill(self.session)
+        return active.name if active is not None else None
 
     def _load_skill(self, name: str) -> None:
         assert self.skills is not None and self.session is not None
@@ -256,6 +265,7 @@ class ChatInterface:
             return
         content = (
             f'Skill "{skill.name}" loaded. Skill directory: {skill.directory}\n'
+            "These instructions are now active and binding for the remainder of this session.\n"
             f"Follow these instructions:\n\n{skill.body}"
         )
         self.session.messages.append(ChatMessage(role="user", content=content))
@@ -270,6 +280,10 @@ class ChatInterface:
             self.presenter.print(f"Error: {exc}")
             return
         self.presenter.print(f'Skill "{skill.name}" loaded from {skill.directory}')
+        self.presenter.print(
+            f"{ACTIVE_SKILL_HEADER} {skill.name} "
+            "(binding until another skill is loaded or /clear)"
+        )
         self._update_status()
 
     def _handle_command(self, text: str) -> bool:

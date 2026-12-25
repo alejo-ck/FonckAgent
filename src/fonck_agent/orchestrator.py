@@ -34,7 +34,7 @@ from fonck_agent.models.base import (
 )
 from fonck_agent.sessions.models import Session, SessionStatus
 from fonck_agent.sessions.repository import SQLiteSessionRepository
-from fonck_agent.skills import SkillRegistry
+from fonck_agent.skills import Skill, SkillError, SkillRegistry
 from fonck_agent.tools.shell import (
     SHELL_TOOL_DEFINITION,
     ShellRequest,
@@ -47,7 +47,20 @@ from fonck_agent.tools.skills import SKILL_TOOL_DEFINITION, SkillTool
 
 SYSTEM_PROMPT = (
     "You are FonckAgent, a general-purpose coding and task assistant. "
-    "Use the shell tool when local actions are needed, inspect results, and provide a concise final answer."
+    "Use the shell tool when local actions are needed, inspect results, and provide a concise final answer. "
+    "A skill loaded in a session is binding: once a skill is loaded, follow its instructions "
+    "for every objective in that session."
+)
+ACTIVE_SKILL_EVENT = "skill.loaded"
+ACTIVE_SKILL_HEADER = "Active skill:"
+ACTIVE_SKILL_BLOCK = (
+    ACTIVE_SKILL_HEADER + " {name}\n"
+    "Skill directory: {directory}\n"
+    "The developer loaded this skill for the remainder of this session. Its instructions are\n"
+    "binding: follow them for every objective, starting with the current one. Do not ask the\n"
+    "developer to restate them.\n"
+    "\n"
+    "{body}"
 )
 ApprovalHandler = Callable[[ShellRequest], bool]
 
@@ -106,6 +119,7 @@ class AgentOrchestrator:
         self.compaction_keep_recent_messages = compaction_keep_recent_messages
         self.skills = skills
         self.skill_tool = SkillTool(skills) if skills is not None else None
+        self._skill_cache: dict[str, Skill | None] = {}
 
     def run(
         self,
@@ -184,8 +198,7 @@ class AgentOrchestrator:
             ("model", "completed")
         ):
             raise OrchestrationError("Cannot start a new objective while another is pending")
-        if not any(message.role == "system" for message in session.messages):
-            session.messages.insert(0, ChatMessage(role="system", content=self._system_prompt()))
+        self._sync_system_prompt(session)
         session.status = SessionStatus.ACTIVE
         session.next_action = "model"
         session.objectives.append(objective)
@@ -209,6 +222,7 @@ class AgentOrchestrator:
             self._fail(session, "Objective token budget exceeded")
             raise OrchestrationError("Objective token budget exceeded")
         iteration = iterations + 1
+        self._sync_system_prompt(session)
         self._maybe_compact(session, iteration, progress_handler)
         self._emit(
             session,
@@ -404,7 +418,52 @@ class AgentOrchestrator:
         self._emit(session, progress_handler, "tool.finish", message=message)
         return True
 
-    def _system_prompt(self) -> str:
+    def active_skill(self, session: Session) -> Skill | None:
+        if self.skills is None:
+            return None
+        for event in reversed(session.events):
+            if event.kind != ACTIVE_SKILL_EVENT:
+                continue
+            name = event.payload.get("name")
+            if not isinstance(name, str) or not name.strip():
+                return None
+            return self._resolve_skill(name)
+        return None
+
+    def _resolve_skill(self, name: str) -> Skill | None:
+        assert self.skills is not None
+        if name in self._skill_cache:
+            return self._skill_cache[name]
+        try:
+            skill: Skill | None = self.skills.get(name)
+        except SkillError:
+            skill = None
+        self._skill_cache[name] = skill
+        return skill
+
+    def _sync_system_prompt(self, session: Session) -> None:
+        desired = self._system_prompt(session)
+        for index, message in enumerate(session.messages):
+            if message.role != "system":
+                continue
+            if message.content != desired:
+                session.messages[index] = ChatMessage(role="system", content=desired)
+            return
+        session.messages.insert(0, ChatMessage(role="system", content=desired))
+
+    def _system_prompt(self, session: Session | None = None) -> str:
+        prompt = self._skill_listing_prompt()
+        skill = self.active_skill(session) if session is not None else None
+        if skill is None:
+            return prompt
+        block = ACTIVE_SKILL_BLOCK.format(
+            name=skill.name,
+            directory=skill.directory,
+            body=skill.body.strip(),
+        )
+        return f"{prompt}\n\n{block}"
+
+    def _skill_listing_prompt(self) -> str:
         if self.skills is None:
             return SYSTEM_PROMPT
         skills = self.skills.list_skills()

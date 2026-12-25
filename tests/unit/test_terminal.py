@@ -1,6 +1,18 @@
 import os
+import termios
+import tty
 
-from fonck_agent.terminal import KeyDecoder, LineEditor, Selector, TerminalConsole
+import pytest
+
+from fonck_agent.terminal import (
+    ConsoleAction,
+    Key,
+    KeyDecoder,
+    LineEditor,
+    Selector,
+    TerminalConsole,
+    _burst_keys,
+)
 from fonck_agent.ui import (
     ANSI_RESET,
     FINAL_RESPONSE_ANSI,
@@ -368,3 +380,378 @@ def test_arrow_redraw_at_bottom_keeps_cursor_on_prompt_without_duplicate_status(
     )
     assert screen.row == prompt_row
     assert screen.column == len("fonck> ") + 1
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"\x1b[200~a\r\nb\x1b[201~", [("paste", "a\nb")]),
+        (b"\x1b[200~a\rb\x1b[201~", [("paste", "a\nb")]),
+        (b"\x1b[200~a\nb\n\x1b[201~", [("paste", "a\nb\n")]),
+        (b"\x1b[200~\x1b[201~", [("paste", "")]),
+        (b"\x1b[200~one\x1b[31mtwo\x1b[201~", [("paste", "one\x1b[31mtwo")]),
+        (b"\x1b[200~a\x1b[201~x", [("paste", "a"), ("char", "x")]),
+    ],
+)
+def test_bracketed_paste_decodes_into_one_verbatim_key(
+    data: bytes,
+    expected: list[tuple[str, str]],
+) -> None:
+    keys = KeyDecoder().decode(data)
+
+    assert [(key.kind, key.text) for key in keys] == expected
+
+
+def test_paste_split_across_chunks_still_yields_one_key() -> None:
+    decoder = KeyDecoder()
+
+    assert decoder.decode(b"\x1b[20") == []
+    assert decoder.decode(b"0~first\r") == []
+    assert decoder.decode(b"\nsecond\x1b[20") == []
+    keys = decoder.decode(b"1~")
+
+    assert [(key.kind, key.text) for key in keys] == [("paste", "first\nsecond")]
+
+
+def test_start_enables_and_close_disables_bracketed_paste(monkeypatch) -> None:
+    monkeypatch.setattr(termios, "tcgetattr", lambda _fd: ["saved"])
+    monkeypatch.setattr(termios, "tcsetattr", lambda *_args: None)
+    monkeypatch.setattr(tty, "setraw", lambda _fd: None)
+    output = _CaptureOutput()
+    console = TerminalConsole(_NoopInput(), output)
+
+    console.start()
+    console.close()
+
+    assert output.data == "\x1b[?2004h\x1b[?2004l"
+
+
+def test_editor_paste_inserts_multiline_text_at_cursor() -> None:
+    editor = LineEditor()
+    editor.set_text("ab")
+    editor.cursor = 1
+    (key,) = KeyDecoder().decode(b"\x1b[200~two\r\nlines\x1b[201~")
+
+    editor.handle(key)
+
+    assert editor.buffer == "atwo\nlinesb"
+    assert editor.cursor == len("atwo\nlines")
+
+
+def test_editor_paste_drops_control_characters() -> None:
+    editor = LineEditor()
+    (key,) = KeyDecoder().decode(b"\x1b[200~a\x1b[31m\x07b\x1b[201~")
+
+    editor.handle(key)
+
+    assert editor.buffer == "a[31mb"
+
+
+def test_console_paste_fills_prompt_and_requests_redraw() -> None:
+    console = TerminalConsole(_NoopInput(), _CaptureOutput())
+
+    for key in KeyDecoder().decode(b"\x1b[200~hello\r\nworld\x1b[201~"):
+        console._handle_key(key)
+
+    assert console._editor.buffer == "hello\nworld"
+    assert console._needs_redraw
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"a\r", ["char", "enter"]),
+        (b"a\n", ["char", "newline"]),
+        (b"a\x1b\r", ["char", "newline"]),
+        (b"a\x1b\n", ["char", "newline"]),
+    ],
+)
+def test_newline_keys_decode_while_enter_still_submits(
+    data: bytes,
+    expected: list[str],
+) -> None:
+    assert _keys(data) == expected
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"a\nb", "a\nb"),
+        (b"a\x1b\rb", "a\nb"),
+        (b"a\x1b\nb", "a\nb"),
+        (b"\x1b[200~a\tb\x1b[201~", "a b"),
+        (b"x\x1b[200~one\r\ntwo\x1b[201~", "xone\ntwo"),
+    ],
+)
+def test_editor_builds_multiline_buffers(data: bytes, expected: str) -> None:
+    editor = LineEditor()
+
+    _type(editor, data)
+
+    assert editor.buffer == expected
+
+
+def test_editor_edits_across_a_newline() -> None:
+    editor = LineEditor()
+    _type(editor, b"ab\ncd")
+
+    _type(editor, b"\x1b[D\x1b[D\x1b[D")
+    assert editor.cursor == 2
+
+    _type(editor, b"\x7f")
+    assert editor.buffer == "a\ncd"
+
+    _type(editor, b"\x1b[C\x1b[C")
+    assert editor.cursor == 3
+
+    _type(editor, b"\x0b")
+    assert editor.buffer == "a\nc"
+
+    editor.set_text("ab\ncd")
+    editor.cursor = 3
+    _type(editor, b"\x7f")
+    assert editor.buffer == "abcd"
+
+
+def _status_snapshot() -> StatusSnapshot:
+    return StatusSnapshot(
+        session_id="s1",
+        model_label="model",
+        iteration=1,
+        max_iterations=2,
+        objective_tokens=10,
+        token_budget=100,
+        context_tokens=20,
+        context_limit_tokens=200,
+        session_tokens=30,
+    )
+
+
+def test_multiline_prompt_renders_indented_rows_and_keeps_cursor_on_its_row(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "fonck_agent.terminal.shutil.get_terminal_size",
+        lambda *_: os.terminal_size((80, 8)),
+    )
+    output = _CaptureOutput()
+    console = TerminalConsole(_NoopInput(), output)
+    console._status = _status_snapshot()
+    console._busy = True
+    console._editor.set_text("one\ntwo")
+    screen = _Screen(rows=6, columns=80)
+
+    console._draw_bottom()
+    screen.feed(output.data)
+    output.data = ""
+
+    lines = screen.lines()
+    assert sum(line.startswith("session s1") for line in lines) == 1
+    assert any("Working" in line for line in lines)
+    first_row = next(
+        index for index, line in enumerate(lines) if line.startswith("fonck> one")
+    )
+    second_row = next(
+        index for index, line in enumerate(lines) if line == " " * len("fonck> ") + "two"
+    )
+    assert second_row == first_row + 1
+    assert (screen.row, screen.column) == (second_row, len("fonck> ") + 3)
+
+    console._editor.cursor = 1
+    console._draw_bottom()
+    screen.feed(output.data)
+
+    lines = screen.lines()
+    assert sum(line.startswith("session s1") for line in lines) == 1
+    assert any("Working" in line for line in lines)
+    first_row = next(
+        index for index, line in enumerate(lines) if line.startswith("fonck> one")
+    )
+    assert (screen.row, screen.column) == (first_row, len("fonck> ") + 1)
+
+
+@pytest.mark.parametrize(
+    ("buffer", "expected"),
+    [
+        ("x" * 80, ["fonck> " + "x" * 72, " " * len("fonck> ") + "x" * 8]),
+        ("one\ntwo", ["fonck> one", " " * len("fonck> ") + "two"]),
+    ],
+)
+def test_prompt_rows_wrap_within_the_terminal_width(
+    monkeypatch,
+    buffer: str,
+    expected: list[str],
+) -> None:
+    monkeypatch.setattr(
+        "fonck_agent.terminal.shutil.get_terminal_size",
+        lambda *_: os.terminal_size((80, 8)),
+    )
+    output = _CaptureOutput()
+    console = TerminalConsole(_NoopInput(), output)
+    console._editor.set_text(buffer)
+    screen = _Screen(rows=6, columns=80)
+
+    console._draw_bottom()
+    screen.feed(output.data)
+
+    rendered = [line for line in screen.lines() if line]
+    assert rendered == expected
+    assert max(len(line) for line in rendered) <= 79
+
+
+def test_print_erases_every_row_of_a_multiline_prompt(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "fonck_agent.terminal.shutil.get_terminal_size",
+        lambda *_: os.terminal_size((80, 8)),
+    )
+    output = _CaptureOutput()
+    console = TerminalConsole(_NoopInput(), output)
+    console._started = True
+    console._editor.set_text("one\ntwo\nthree")
+    screen = _Screen(rows=6, columns=80)
+
+    console._draw_bottom()
+    screen.feed(output.data)
+    output.data = ""
+
+    console._write_above("next")
+    screen.feed(output.data)
+
+    lines = screen.lines()
+    assert "next" in lines
+    assert not any("fonck>" in line for line in lines)
+    assert not any(
+        word in line for line in lines for word in ("one", "two", "three")
+    )
+
+
+def test_console_submits_a_pasted_block_as_one_prompt(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "fonck_agent.terminal.shutil.get_terminal_size",
+        lambda *_: os.terminal_size((80, 8)),
+    )
+    read_fd, write_fd = os.pipe()
+    input_stream = os.fdopen(read_fd, "rb", buffering=0)
+    console = TerminalConsole(input_stream, _CaptureOutput())
+    console._started = True
+
+    try:
+        os.write(write_fd, b"\x1b[200~one\r\ntwo\x1b[201~")
+        assert console.poll(1.0) == []
+        assert console._editor.buffer == "one\ntwo"
+
+        os.write(write_fd, b"\r")
+        actions = console.poll(1.0)
+    finally:
+        os.close(write_fd)
+        input_stream.close()
+
+    assert actions == [ConsoleAction("submit", "one\ntwo")]
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected"),
+    [
+        # a lone enter is the submit the user pressed after the paste
+        ([Key("enter")], ["enter"]),
+        ([Key("char", "a")], ["char"]),
+        # any burst holding other keys is paste content: its enters are newlines
+        ([Key("char", "a"), Key("enter")], ["char", "newline"]),
+        (
+            [Key("char", "a"), Key("enter"), Key("char", "b")],
+            ["char", "newline", "char"],
+        ),
+        # a trailing newline in the clipboard does not submit either
+        (
+            [Key("char", "a"), Key("enter"), Key("char", "b"), Key("enter")],
+            ["char", "newline", "char", "newline"],
+        ),
+        # CRLF collapses to a single line break, not enter + newline
+        (
+            [Key("char", "a"), Key("enter"), Key("newline"), Key("char", "b")],
+            ["char", "newline", "char"],
+        ),
+        # a bracketed paste is one key and is left alone
+        ([Key("paste", "one\ntwo")], ["paste"]),
+        ([Key("paste", "one\ntwo"), Key("enter")], ["paste", "newline"]),
+    ],
+)
+def test_burst_enters_become_newlines_and_only_a_lone_enter_submits(
+    keys: list[Key],
+    expected: list[str],
+) -> None:
+    assert [key.kind for key in _burst_keys(keys)] == expected
+
+
+def test_raw_paste_without_bracketed_paste_builds_one_prompt(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "fonck_agent.terminal.shutil.get_terminal_size",
+        lambda *_: os.terminal_size((80, 8)),
+    )
+    read_fd, write_fd = os.pipe()
+    input_stream = os.fdopen(read_fd, "rb", buffering=0)
+    console = TerminalConsole(input_stream, _CaptureOutput())
+    console._started = True
+
+    try:
+        # no \x1b[200~ .. \x1b[201~ wrapper: line breaks arrive as plain \r
+        os.write(write_fd, b"one\rtwo")
+        actions = console.poll(1.0)
+        assert actions == []
+        assert console._editor.buffer == "one\ntwo"
+
+        os.write(write_fd, b"\r")
+        submitted = console.poll(1.0)
+    finally:
+        os.close(write_fd)
+        input_stream.close()
+
+    assert submitted == [ConsoleAction("submit", "one\ntwo")]
+
+
+def test_raw_paste_ending_in_a_newline_waits_for_a_separate_submit(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "fonck_agent.terminal.shutil.get_terminal_size",
+        lambda *_: os.terminal_size((80, 8)),
+    )
+    read_fd, write_fd = os.pipe()
+    input_stream = os.fdopen(read_fd, "rb", buffering=0)
+    console = TerminalConsole(input_stream, _CaptureOutput())
+    console._started = True
+
+    try:
+        # the clipboard's trailing line break is paste content, not a submit
+        os.write(write_fd, b"one\rtwo\r")
+        assert console.poll(1.0) == []
+        assert console._editor.buffer == "one\ntwo\n"
+
+        os.write(write_fd, b"\r")
+        actions = console.poll(1.0)
+    finally:
+        os.close(write_fd)
+        input_stream.close()
+
+    assert actions == [ConsoleAction("submit", "one\ntwo")]
+
+
+def test_raw_crlf_paste_does_not_double_the_line_breaks(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "fonck_agent.terminal.shutil.get_terminal_size",
+        lambda *_: os.terminal_size((80, 8)),
+    )
+    read_fd, write_fd = os.pipe()
+    input_stream = os.fdopen(read_fd, "rb", buffering=0)
+    console = TerminalConsole(input_stream, _CaptureOutput())
+    console._started = True
+
+    try:
+        os.write(write_fd, b"one\r\ntwo")
+        assert console.poll(1.0) == []
+        buffer = console._editor.buffer
+    finally:
+        os.close(write_fd)
+        input_stream.close()
+
+    assert buffer == "one\ntwo"

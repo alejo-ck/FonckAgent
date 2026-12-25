@@ -499,6 +499,10 @@ def test_load_skill_tool_returns_body_directory_and_records_event(
     assert payload["name"] == "demo"
     assert payload["directory"] == str(skill_dir)
     assert "Use the demo workflow." in payload["body"]
+    assert payload["instructions"] == (
+        "This skill is now the active skill of this session. Its instructions are binding: "
+        "follow them for every objective, starting with the current one."
+    )
     skill_events = [event for event in result.events if event.kind == "skill.loaded"]
     assert len(skill_events) == 1
     assert skill_events[0].payload == {
@@ -544,22 +548,101 @@ def test_load_skill_unknown_returns_error_content_and_continues(
 
 
 @pytest.mark.parametrize(
-    ("with_skills", "has_skill", "expect_listing"),
+    ("with_registry", "payloads", "expected"),
     [
-        (False, False, False),
-        (True, False, False),
-        (True, True, True),
+        pytest.param(False, [{"name": "demo"}], None, id="no-registry"),
+        pytest.param(True, [], None, id="no-skill-loaded-event"),
+        pytest.param(True, [{"name": "demo"}], "demo", id="single-load"),
+        pytest.param(True, [{"name": "demo"}, {"name": "other"}], "other", id="last-load-wins"),
+        pytest.param(True, [{"name": "demo"}, {"name": "demo"}], "demo", id="same-skill-twice"),
+        pytest.param(True, [{"name": "ghost"}, {"name": "demo"}], "demo", id="older-ghost-newest-ok"),
+        pytest.param(True, [{"name": "demo"}, {"name": "ghost"}], None, id="newest-ghost-no-fallback"),
+        pytest.param(True, [{"name": "demo"}, {}], None, id="newest-event-without-name"),
+        pytest.param(True, [{"name": "demo"}, {"name": 7}], None, id="newest-event-name-not-str"),
+        pytest.param(True, [{"name": "demo"}, {"name": "   "}], None, id="newest-event-name-blank"),
     ],
 )
-def test_system_prompt_lists_skills_only_when_available(
-    with_skills: bool,
-    has_skill: bool,
-    expect_listing: bool,
+def test_active_skill_derives_from_newest_skill_loaded_event(
+    with_registry: bool,
+    payloads: list[dict[str, object]],
+    expected: str | None,
     data_dir: Path,
     workspace: Path,
 ) -> None:
     repository = SQLiteSessionRepository(data_dir / "sessions.db")
     session = repository.create_session(workspace)
+    registry: SkillRegistry | None = None
+    if with_registry:
+        registry = _skill_registry(workspace / "skills")
+        _skill_registry(workspace / "skills", name="other")
+    for payload in payloads:
+        repository.append_event(session, "skill.loaded", payload)
+    repository.append_event(session, "objective", {"content": "not a skill event"})
+    orchestrator = _orchestrator(repository, workspace, [], skills=registry)
+
+    active = orchestrator.active_skill(session)
+
+    assert (active.name if active is not None else None) == expected
+
+
+def test_active_skill_objective_completes_when_skill_file_is_gone(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    registry = _skill_registry(workspace / "skills")
+    repository.append_event(session, "skill.loaded", {"name": "demo"})
+    (workspace / "skills" / "demo" / "SKILL.md").unlink()
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [ModelResponse(content="Done")],
+        skills=registry,
+    )
+
+    result = orchestrator.run(session, "Continue without the skill")
+
+    assert result.status is SessionStatus.COMPLETED
+    assert orchestrator.active_skill(session) is None
+
+
+def test_active_skill_resolution_is_cached_per_name(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    registry = _skill_registry(workspace / "skills")
+    repository.append_event(session, "skill.loaded", {"name": "demo"})
+    orchestrator = _orchestrator(repository, workspace, [], skills=registry)
+
+    first = orchestrator.active_skill(session)
+    (workspace / "skills" / "demo" / "SKILL.md").unlink()
+
+    assert first is not None
+    assert orchestrator.active_skill(session) is first
+
+
+@pytest.mark.parametrize(
+    ("with_skills", "has_skill", "active_skill"),
+    [
+        pytest.param(False, False, False, id="no-registry"),
+        pytest.param(True, False, False, id="registry-without-skills"),
+        pytest.param(True, True, False, id="registry-idle"),
+        pytest.param(True, True, True, id="registry-active-skill"),
+    ],
+)
+def test_system_prompt_lists_skills_only_when_available(
+    with_skills: bool,
+    has_skill: bool,
+    active_skill: bool,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    skill_dir = (workspace / "skills" / "demo").resolve()
     skills = None
     if with_skills:
         roots = workspace / "skills"
@@ -568,6 +651,8 @@ def test_system_prompt_lists_skills_only_when_available(
         else:
             roots.mkdir(parents=True, exist_ok=True)
             skills = SkillRegistry([roots])
+    if active_skill:
+        repository.append_event(session, "skill.loaded", {"name": "demo"})
     adapter = FakeModelAdapter([ModelResponse(content="Done")])
     orchestrator = AgentOrchestrator(
         model=adapter,
@@ -578,6 +663,7 @@ def test_system_prompt_lists_skills_only_when_available(
 
     orchestrator.run(session, "Check prompt")
 
+    expect_listing = with_skills and has_skill
     messages, tools = adapter.requests[0]
     prompt = messages[0].content or ""
     if expect_listing:
@@ -586,9 +672,164 @@ def test_system_prompt_lists_skills_only_when_available(
     else:
         assert prompt == SYSTEM_PROMPT
         assert "Available skills:" not in prompt
+    if active_skill:
+        assert prompt.startswith(SYSTEM_PROMPT)
+        assert f"Active skill: demo\nSkill directory: {skill_dir}\n" in prompt
+        assert "Use the demo workflow." in prompt
+        assert prompt.index("Available skills:") < prompt.index("Active skill: demo")
+    else:
+        assert "Active skill:" not in prompt
     assert [tool.name for tool in tools] == (
         ["shell", "load_skill"] if with_skills else ["shell"]
     )
+
+
+def test_active_skill_block_is_used_for_every_objective_with_one_system_message(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    skill_dir = (workspace / "skills" / "demo").resolve()
+    repository.append_event(session, "skill.loaded", {"name": "demo"})
+    adapter = FakeModelAdapter([ModelResponse(content="First"), ModelResponse(content="Second")])
+    orchestrator = AgentOrchestrator(
+        model=adapter,
+        repository=repository,
+        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        skills=_skill_registry(workspace / "skills"),
+    )
+
+    orchestrator.run(session, "First objective")
+    result = orchestrator.run(session, "Second objective")
+
+    assert result.status is SessionStatus.COMPLETED
+    system_messages = [message for message in result.messages if message.role == "system"]
+    assert len(system_messages) == 1
+    assert result.messages[0] is system_messages[0]
+    assert "Use the demo workflow." in (system_messages[0].content or "")
+    assert len(adapter.requests) == 2
+    for messages, _ in adapter.requests:
+        assert messages[0].role == "system"
+        prompt = messages[0].content or ""
+        assert f"Active skill: demo\nSkill directory: {skill_dir}\n" in prompt
+        assert "Use the demo workflow." in prompt
+
+
+def test_skill_loaded_between_objectives_rewrites_the_system_message_in_place(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    adapter = FakeModelAdapter([ModelResponse(content="First"), ModelResponse(content="Second")])
+    orchestrator = AgentOrchestrator(
+        model=adapter,
+        repository=repository,
+        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        skills=_skill_registry(workspace / "skills"),
+    )
+
+    first = orchestrator.run(session, "First objective")
+    repository.append_event(first, "skill.loaded", {"name": "demo"})
+    second = orchestrator.run(first, "Second objective")
+
+    system_messages = [message for message in second.messages if message.role == "system"]
+    assert len(system_messages) == 1
+    assert second.messages.index(system_messages[0]) == 0
+    first_prompt = adapter.requests[0][0][0].content or ""
+    assert "Available skills:" in first_prompt
+    assert "Active skill:" not in first_prompt
+    second_prompt = adapter.requests[1][0][0].content or ""
+    assert "Available skills:" in second_prompt
+    assert "Active skill: demo" in second_prompt
+    assert "Use the demo workflow." in second_prompt
+
+
+def test_active_skill_block_survives_auto_compaction(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    repository.append_event(session, "skill.loaded", {"name": "demo"})
+    adapter = FakeModelAdapter(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="call-1",
+                        name="shell",
+                        arguments={"command": "printf compacted"},
+                    ),
+                ),
+                usage=TokenUsage(prompt_tokens=80, completion_tokens=20, total_tokens=100),
+            ),
+            ModelResponse(
+                content="Summary of work",
+                usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            ),
+            ModelResponse(
+                content="Done after compaction",
+                usage=TokenUsage(prompt_tokens=30, completion_tokens=5, total_tokens=35),
+            ),
+        ]
+    )
+    orchestrator = AgentOrchestrator(
+        model=adapter,
+        repository=repository,
+        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        skills=_skill_registry(workspace / "skills"),
+        context_limit_tokens=100,
+        compaction_threshold_percent=50,
+        compaction_keep_recent_messages=2,
+    )
+
+    result = orchestrator.run(session, "Stay within context")
+
+    assert result.status is SessionStatus.COMPLETED
+    assert len([event for event in result.events if event.kind == "context.compacted"]) == 1
+    assert result.messages[0].role == "system"
+    assert "Active skill: demo" in (result.messages[0].content or "")
+    assert "Use the demo workflow." in (result.messages[0].content or "")
+    assert result.messages[1].content == f"{SUMMARY_PREFIX}\nSummary of work"
+    compaction_messages, compaction_tools = adapter.requests[1]
+    assert compaction_tools == ()
+    assert compaction_messages[0].content == COMPACTION_PROMPT
+    assert [message.role for message in compaction_messages[1:]] == ["user"]
+    after_compaction_messages, _ = adapter.requests[2]
+    assert "Active skill: demo" in (after_compaction_messages[0].content or "")
+    assert "Use the demo workflow." in (after_compaction_messages[0].content or "")
+
+
+def test_system_message_is_reused_when_the_active_skill_did_not_change(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    repository.append_event(session, "skill.loaded", {"name": "demo"})
+    adapter = FakeModelAdapter(
+        [
+            _tool_response("call-1", "printf one"),
+            ModelResponse(content="First"),
+            ModelResponse(content="Second"),
+        ]
+    )
+    orchestrator = AgentOrchestrator(
+        model=adapter,
+        repository=repository,
+        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        skills=_skill_registry(workspace / "skills"),
+    )
+
+    orchestrator.run(session, "First objective")
+    result = orchestrator.run(session, "Second objective")
+
+    prompts = [messages[0] for messages, _ in adapter.requests]
+    assert len(prompts) == 3
+    assert len({id(prompt) for prompt in prompts}) == 1
+    assert result.messages[0] is prompts[0]
 
 
 @pytest.mark.parametrize(
@@ -657,7 +898,7 @@ def test_auto_compaction_runs_before_next_model_request_and_resumes(
         model=adapter,
         repository=repository,
         shell=ShellTool(TrustedRootPolicy((workspace,))),
-        context_limit_tokens=100,
+        context_limit_tokens=200,
         compaction_threshold_percent=50,
         compaction_keep_recent_messages=2,
     )
@@ -703,7 +944,7 @@ def test_auto_compaction_runs_before_next_model_request_and_resumes(
         model=FakeModelAdapter([ModelResponse(content="Resumed")]),
         repository=repository,
         shell=ShellTool(TrustedRootPolicy((workspace,))),
-        context_limit_tokens=100,
+        context_limit_tokens=200,
         compaction_threshold_percent=50,
         compaction_keep_recent_messages=2,
     ).run(restored, "Next objective")
