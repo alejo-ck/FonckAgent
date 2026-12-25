@@ -50,8 +50,9 @@ def test_load_settings_reads_trusted_roots_and_defaults(
     assert settings.database_path == data_dir / "sessions.db"
     assert settings.request_timeout_seconds == 60
     assert settings.max_retries == 2
-    assert settings.max_iterations == 8
+    assert settings.max_iterations == 100
     assert settings.token_budget == 100_000
+    assert settings.loop_repetition_limit == 3
     assert settings.context_limit_tokens == 64_000
     assert settings.auto_compaction is True
     assert settings.compaction_threshold_percent == 80
@@ -171,6 +172,9 @@ def test_load_settings_reads_compaction_overrides(
         ("max_retries", "-1"),
         ("max_iterations", '"invalid"'),
         ("token_budget", "0"),
+        ("loop_repetition_limit", "0"),
+        ("loop_repetition_limit", "1"),
+        ("loop_repetition_limit", '"invalid"'),
         ("shell_output_limit_bytes", '"invalid"'),
         ("skill_roots", '"not-a-list"'),
         ("skill_roots", "[123]"),
@@ -223,6 +227,7 @@ def test_file_config_overrides_limits(
                 "max_retries = 0",
                 "max_iterations = 3",
                 "token_budget = 2048",
+                "loop_repetition_limit = 4",
                 "shell_timeout_seconds = 10",
                 "shell_output_limit_bytes = 1024",
             ]
@@ -236,6 +241,7 @@ def test_file_config_overrides_limits(
     assert settings.max_retries == 0
     assert settings.max_iterations == 3
     assert settings.token_budget == 2048
+    assert settings.loop_repetition_limit == 4
     assert settings.shell_timeout_seconds == 10
     assert settings.shell_output_limit_bytes == 1024
 

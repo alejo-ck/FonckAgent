@@ -194,6 +194,141 @@ def test_execution_budgets_fail_cleanly(
     assert events[-1].objective_tokens == last_tokens
 
 
+def test_repetitive_action_opens_circuit_breaker_before_executing_it_again(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [
+            _tool_response("call-1", "printf loop"),
+            _tool_response("call-2", "printf loop"),
+            _tool_response("call-3", "printf loop"),
+            ModelResponse(content="Too late"),
+        ],
+    )
+
+    with pytest.raises(OrchestrationError, match="Repetitive loop detected"):
+        orchestrator.run(session, "Loop on one action")
+
+    restored = repository.get_session(session.id)
+    assert restored.status is SessionStatus.FAILED
+    assert restored.next_action == "failed"
+    assert len([message for message in restored.messages if message.role == "tool"]) == 2
+    loop_events = [event for event in restored.events if event.kind == "loop.detected"]
+    assert len(loop_events) == 1
+    assert loop_events[0].payload["cycle_length"] == 1
+    assert loop_events[0].payload["repetitions"] == 3
+    assert restored.events[-1].kind == "error"
+    assert "Repetitive loop detected" in restored.events[-1].payload["message"]
+
+
+def test_repetitive_cycle_detection_catches_alternating_actions(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    commands = ["printf a", "printf b"] * 3
+    responses = [
+        _tool_response(f"call-{index}", command)
+        for index, command in enumerate(commands, start=1)
+    ]
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [*responses, ModelResponse(content="Too late")],
+    )
+
+    with pytest.raises(OrchestrationError, match="Repetitive loop detected"):
+        orchestrator.run(session, "Loop on two actions")
+
+    restored = repository.get_session(session.id)
+    loop_event = next(event for event in restored.events if event.kind == "loop.detected")
+    assert loop_event.payload["cycle_length"] == 2
+    assert loop_event.payload["repetitions"] == 3
+    assert len([message for message in restored.messages if message.role == "tool"]) == 5
+
+
+def test_action_repeated_twice_is_allowed(data_dir: Path, workspace: Path) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [
+            _tool_response("call-1", "printf twice"),
+            _tool_response("call-2", "printf twice"),
+            ModelResponse(content="Done"),
+        ],
+    )
+
+    result = orchestrator.run(session, "Repeat twice")
+
+    assert result.status is SessionStatus.COMPLETED
+    assert not [event for event in result.events if event.kind == "loop.detected"]
+
+
+def test_default_iteration_limit_allows_long_non_repetitive_objectives(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    responses = [
+        _tool_response(f"call-{index}", f"printf {index}")
+        for index in range(1, 11)
+    ]
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [*responses, ModelResponse(content="Done")],
+    )
+
+    result = orchestrator.run(session, "Run ten distinct actions")
+
+    assert result.status is SessionStatus.COMPLETED
+    assert orchestrator.max_iterations >= 100
+    assert len([message for message in result.messages if message.role == "tool"]) == 10
+
+
+def test_repetitive_loop_history_survives_approval_pause_and_resume(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    command = "printf resumed-loop"
+    pauser = _orchestrator(
+        repository,
+        data_dir,
+        [_tool_response("call-1", command)],
+    )
+    paused = pauser.run(session, "Pause before loop")
+    assert paused.next_action == "approval:call-1"
+    restored = repository.get_session(session.id)
+    resumed = _orchestrator(
+        repository,
+        data_dir,
+        [
+            _tool_response("call-2", command),
+            _tool_response("call-3", command),
+            ModelResponse(content="Too late"),
+        ],
+    )
+
+    with pytest.raises(OrchestrationError, match="Repetitive loop detected"):
+        resumed.run(restored, approval_handler=lambda request: True)
+
+    final = repository.get_session(session.id)
+    assert final.status is SessionStatus.FAILED
+    assert any(event.kind == "loop.detected" for event in final.events)
+    assert len([message for message in final.messages if message.role == "tool"]) == 2
+
+
 def test_progress_events_follow_phase_order_for_direct_answer(
     data_dir: Path,
     workspace: Path,

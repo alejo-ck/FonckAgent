@@ -165,10 +165,10 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
     assert (workspace / "note.txt").read_text() == "hello"
     rendered = "\n".join(output)
     assert f'Skill "demo-skill" loaded from {skill_dir.resolve()}' in rendered
-    assert "[iter 1/8] requesting deepseek-api/deepseek-flash…" in rendered
+    assert "[iter 1/100] requesting deepseek-api/deepseek-flash…" in rendered
     assert "running shell:" in rendered
     assert "shell finished (exit 0" in rendered
-    assert "[iter 1/8] compacting context…" in rendered
+    assert "[iter 1/100] compacting context…" in rendered
     assert "context compacted (1 messages summarized)" in rendered
     assert any(
         line.startswith(f"session {session.id} | deepseek-api/deepseek-flash |")

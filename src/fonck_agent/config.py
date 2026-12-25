@@ -8,8 +8,9 @@ DEFAULT_DATA_DIR = "~/.fonck"
 DEFAULT_TRUSTED_ROOT = "~/Workspace"
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
 DEFAULT_MAX_RETRIES = 2
-DEFAULT_MAX_ITERATIONS = 8
+DEFAULT_MAX_ITERATIONS = 100
 DEFAULT_TOKEN_BUDGET = 100_000
+DEFAULT_LOOP_REPETITION_LIMIT = 3
 DEFAULT_SHELL_TIMEOUT_SECONDS = 60.0
 DEFAULT_SHELL_OUTPUT_LIMIT_BYTES = 65_536
 DEFAULT_SKILL_ROOTS = ("~/.cline/skills", "~/.fonck/skills")
@@ -76,6 +77,7 @@ class Settings:
     max_retries: int
     max_iterations: int
     token_budget: int
+    loop_repetition_limit: int
     shell_timeout_seconds: float
     shell_output_limit_bytes: int
     skill_roots: tuple[Path, ...]
@@ -96,6 +98,7 @@ class FileConfig:
     max_retries: int
     max_iterations: int
     token_budget: int
+    loop_repetition_limit: int
     shell_timeout_seconds: float
     shell_output_limit_bytes: int
     skill_roots: tuple[Path, ...]
@@ -150,6 +153,7 @@ def load_settings(
         max_retries=file_config.max_retries,
         max_iterations=file_config.max_iterations,
         token_budget=file_config.token_budget,
+        loop_repetition_limit=file_config.loop_repetition_limit,
         shell_timeout_seconds=file_config.shell_timeout_seconds,
         shell_output_limit_bytes=file_config.shell_output_limit_bytes,
         skill_roots=file_config.skill_roots,
@@ -305,6 +309,10 @@ def _load_file_config(config_file: Path) -> FileConfig:
             data.get("token_budget", DEFAULT_TOKEN_BUDGET),
             "token_budget",
         ),
+        loop_repetition_limit=_at_least_two_int(
+            data.get("loop_repetition_limit", DEFAULT_LOOP_REPETITION_LIMIT),
+            "loop_repetition_limit",
+        ),
         shell_timeout_seconds=_positive_float(
             data.get("shell_timeout_seconds", DEFAULT_SHELL_TIMEOUT_SECONDS),
             "shell_timeout_seconds",
@@ -378,6 +386,13 @@ def _percent(value: object, name: str) -> int:
     parsed = _nonnegative_int(value, name)
     if not 1 <= parsed <= 100:
         raise ConfigurationError(f"{name} must be between 1 and 100")
+    return parsed
+
+
+def _at_least_two_int(value: object, name: str) -> int:
+    parsed = _positive_int(value, name)
+    if parsed < 2:
+        raise ConfigurationError(f"{name} must be at least 2")
     return parsed
 
 

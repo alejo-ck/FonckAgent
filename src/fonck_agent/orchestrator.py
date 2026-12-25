@@ -13,6 +13,15 @@ from fonck_agent.config import (
     DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES,
     DEFAULT_COMPACTION_THRESHOLD_PERCENT,
     DEFAULT_CONTEXT_LIMIT_TOKENS,
+    DEFAULT_LOOP_REPETITION_LIMIT,
+    DEFAULT_MAX_ITERATIONS,
+    DEFAULT_TOKEN_BUDGET,
+)
+from fonck_agent.loop_guard import (
+    ActionFingerprint,
+    LoopDetection,
+    find_repetitive_loop,
+    payload_action_fingerprint,
 )
 from fonck_agent.models.base import (
     ChatMessage,
@@ -76,8 +85,9 @@ class AgentOrchestrator:
         model: ModelAdapter,
         repository: SQLiteSessionRepository,
         shell: ShellTool,
-        max_iterations: int = 8,
-        token_budget: int = 100_000,
+        max_iterations: int = DEFAULT_MAX_ITERATIONS,
+        token_budget: int = DEFAULT_TOKEN_BUDGET,
+        loop_repetition_limit: int = DEFAULT_LOOP_REPETITION_LIMIT,
         context_limit_tokens: int = DEFAULT_CONTEXT_LIMIT_TOKENS,
         auto_compaction: bool = DEFAULT_AUTO_COMPACTION,
         compaction_threshold_percent: int = DEFAULT_COMPACTION_THRESHOLD_PERCENT,
@@ -89,6 +99,7 @@ class AgentOrchestrator:
         self.shell = shell
         self.max_iterations = max_iterations
         self.token_budget = token_budget
+        self.loop_repetition_limit = loop_repetition_limit
         self.context_limit_tokens = context_limit_tokens
         self.auto_compaction = auto_compaction
         self.compaction_threshold_percent = compaction_threshold_percent
@@ -240,6 +251,14 @@ class AgentOrchestrator:
             iteration=iteration,
             message=f"model response received ({response.usage.total_tokens} tokens)",
         )
+        if response.tool_calls:
+            detection = self._repetitive_loop(session)
+            if detection is not None:
+                self.repository.append_event(
+                    session, "loop.detected", detection.payload()
+                )
+                self._fail(session, detection.message)
+                raise OrchestrationError(detection.message)
         return response
 
     def _maybe_compact(
@@ -454,19 +473,33 @@ class AgentOrchestrator:
         )
 
     def _objective_progress(self, session: Session) -> tuple[int, int]:
-        objective_sequence = 0
-        usage_at_start = 0
-        for event in reversed(session.events):
-            if event.kind == "objective":
-                objective_sequence = event.sequence or 0
-                usage_at_start = event.payload.get("usage_at_start", 0)
-                break
+        objective_sequence, usage_at_start = self._objective_start(session)
         iterations = sum(
             event.kind == "model.response"
             and (event.sequence or 0) > objective_sequence
             for event in session.events
         )
         return usage_at_start, iterations
+
+    def _repetitive_loop(self, session: Session) -> LoopDetection | None:
+        objective_sequence, _ = self._objective_start(session)
+        actions: list[ActionFingerprint] = []
+        for event in session.events:
+            if event.kind != "model.response" or (event.sequence or 0) <= objective_sequence:
+                continue
+            action = payload_action_fingerprint(event.payload.get("tool_calls"))
+            if action is not None:
+                actions.append(action)
+        return find_repetitive_loop(
+            actions,
+            repetition_limit=self.loop_repetition_limit,
+        )
+
+    def _objective_start(self, session: Session) -> tuple[int, int]:
+        for event in reversed(session.events):
+            if event.kind == "objective":
+                return event.sequence or 0, event.payload.get("usage_at_start", 0)
+        return 0, 0
 
     def _fail(self, session: Session, message: str) -> None:
         session.status = SessionStatus.FAILED

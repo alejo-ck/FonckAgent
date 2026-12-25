@@ -94,16 +94,16 @@ An interrupted objective continues from its persisted next action. Resuming a co
 While an objective runs, chat prints progress lines such as:
 
 ```text
-[iter 1/8] requesting deepseek-api/deepseek-flash…
-[iter 1/8] running shell: python -m pytest -q
-[iter 1/8] shell finished (exit 0, 0.42s)
-[iter 2/8] model response received (1840 tokens)
+[iter 1/100] requesting deepseek-api/deepseek-flash…
+[iter 1/100] running shell: python -m pytest -q
+[iter 1/100] shell finished (exit 0, 0.42s)
+[iter 2/100] model response received (1840 tokens)
 ```
 
 A one-line status summary is refreshed on every progress event and after each model response:
 
 ```text
-session 6f1c… | deepseek-api/deepseek-flash | iter 2/8 | ctx 12,340/64,000 (19%) | objective 18,900/100,000 (19%) | session total 45,600
+session 6f1c… | deepseek-api/deepseek-flash | iter 2/100 | ctx 12,340/64,000 (19%) | objective 18,900/100,000 (19%) | session total 45,600
 ```
 
 Fields: session id, active provider/model, current iteration (`N/M`), estimated context tokens against `context_limit_tokens` (same basis as compaction), objective tokens against `token_budget`, and cumulative session tokens. On a TTY, Rich updates the status line in place while an objective runs; while waiting for input it leaves the latest status line directly above the `fonck>` prompt (live rendering is suspended before reading input so typing is never overwritten). Shell approval prompts also suspend live rendering and restore it afterwards. When stdout is not a TTY (pipes, redirects, tests), each update prints the rendered status line once.
@@ -212,10 +212,13 @@ Defaults:
 |---|---|
 | DeepSeek request timeout | 60 seconds |
 | Transient network/429/5xx retries | 2 |
-| Model/tool iterations per objective | 8 |
+| Model/tool iterations per objective | 100 |
 | Token budget per objective | 100,000 |
+| Repeated action cycles before circuit breaker | 3 |
 
-Retries use exponential backoff and respect `Retry-After`. Each limit can be set in `~/.fonck/config.toml` with `request_timeout_seconds`, `max_retries`, `max_iterations`, and `token_budget`.
+Retries use exponential backoff and respect `Retry-After`. Each limit can be set in `~/.fonck/config.toml` with `request_timeout_seconds`, `max_retries`, `max_iterations`, `token_budget`, and `loop_repetition_limit`.
+
+`max_iterations` is a high emergency ceiling. To stop unproductive loops sooner, the orchestrator fingerprints each model response's tool-call action (tool names plus canonicalized arguments) within the current objective, including across pause/resume. When the same action or action cycle repeats `loop_repetition_limit` times (default `3`, meaning more than twice), the circuit breaker opens before the repeated action executes again: the objective fails with `Repetitive loop detected…`, records a `loop.detected` event followed by an `error` event, and leaves the session failed for inspection or a fresh objective. Repetition history is reconstructed from persisted events, so resuming a paused objective keeps the same guard state.
 
 DeepSeek [Context Caching](https://api-docs.deepseek.com/guides/kv_cache/) is automatic. FonckAgent preserves append-only conversation prefixes and reports `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens` as cache hits and misses after responses. It does not cache generated responses locally. Cache hits are best-effort and are not guaranteed.
 
@@ -250,6 +253,7 @@ The live tests use the configured model and temporary trusted workspaces. The de
 - **Authentication or rate-limit errors**: Check the key, account access, and provider status. Retry limits are configurable.
 - **Approval prompt appears unexpectedly**: Check the session workspace and resolved `trusted_roots` configuration.
 - **Command or request timeout**: Increase the corresponding timeout only when necessary.
+- **Repetitive loop detected**: The agent repeated the same tool action or action cycle more than twice; inspect the recorded `loop.detected` event, refine the objective or context, and raise `loop_repetition_limit` only if the repetition is intentional.
 - **Iteration or token budget exceeded**: Start a more focused objective or raise the relevant budget deliberately.
 - **Session not found**: Use `uv run fonck sessions` to list valid UUIDs.
 - **Database corruption or unsupported schema**: Preserve the file for diagnosis; FonckAgent does not overwrite it automatically.

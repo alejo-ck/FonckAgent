@@ -661,7 +661,7 @@ def test_auto_compaction_renders_progress_and_status_updates(
 
     chat.run(session)
 
-    assert "[iter 2/8] compacting context…" in output
+    assert "[iter 2/100] compacting context…" in output
     assert any("context compacted (1 messages summarized)" in line for line in output)
     assert any(line.startswith(f"session {session.id} |") and "objective " in line for line in output)
     assert [event for event in session.events if event.kind == "context.compacted"]
