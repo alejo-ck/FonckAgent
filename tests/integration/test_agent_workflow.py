@@ -2,7 +2,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from fonck_agent.chat import ChatInterface, scripted_input
+from fonck_agent.chat import SKILL_EXECUTION_PROMPT, ChatInterface, scripted_input
 from fonck_agent.compaction import SUMMARY_PREFIX
 from fonck_agent.models.base import ModelResponse, TokenUsage, ToolCall
 from fonck_agent.models.fake import FakeModelAdapter
@@ -111,6 +111,10 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
     )
     skills = SkillRegistry([workspace / ".fonck" / "skills"])
     responses = [
+        ModelResponse(
+            content="Skill objective started",
+            usage=TokenUsage(prompt_tokens=10, completion_tokens=3, total_tokens=13),
+        ),
         _call("call-1", _write(workspace / "note.txt", "hello")),
         ModelResponse(
             content="Note created",
@@ -146,7 +150,8 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
         input_fn=scripted_input(
             iter(
                 [
-                    "/skills load demo-skill",
+                    "/load-skill",
+                    "1",
                     "Create note",
                     "/clear",
                     "First big objective",
@@ -165,6 +170,9 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
 
     assert (workspace / "note.txt").read_text() == "hello"
     old_session_prompt = adapter.requests[0][0][0].content or ""
+    assert adapter.requests[0][0][-1].content == SKILL_EXECUTION_PROMPT.format(
+        name="demo-skill"
+    )
     assert old_session_prompt.startswith(SYSTEM_PROMPT)
     assert f"Active skill: demo-skill\nSkill directory: {skill_dir.resolve()}\n" in (
         old_session_prompt
@@ -195,7 +203,10 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
     assert rendered.count(f"Session: {new_id}") == 2
 
     old_session = SQLiteSessionRepository(data_dir / "sessions.db").get_session(session.id)
-    assert old_session.objectives == ["Create note"]
+    assert old_session.objectives == [
+        SKILL_EXECUTION_PROMPT.format(name="demo-skill"),
+        "Create note",
+    ]
     assert old_session.status.value == "completed"
     assert old_session.messages[1].content.startswith('Skill "demo-skill" loaded.')
     assert any(event.kind == "skill.loaded" for event in old_session.events)
@@ -240,7 +251,11 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
 
     assert "Old session resumed" in resume_output
     resumed_old = repository.get_session(session.id)
-    assert resumed_old.objectives == ["Create note", "Follow up"]
+    assert resumed_old.objectives == [
+        SKILL_EXECUTION_PROMPT.format(name="demo-skill"),
+        "Create note",
+        "Follow up",
+    ]
     assert resumed_old.status.value == "completed"
 
 

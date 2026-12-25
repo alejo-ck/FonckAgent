@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from fonck_agent.chat import ChatInterface, scripted_input
+from fonck_agent.chat import SKILL_EXECUTION_PROMPT, ChatInterface, scripted_input
 from fonck_agent.models.base import (
     ChatMessage,
     ModelProviderError,
@@ -76,7 +76,7 @@ def test_new_chat_objective_sessions_help_and_exit(data_dir: Path, workspace: Pa
     assert "/resume SESSION_ID" in rendered
     assert "/clear" in rendered
     assert "/skills" in rendered
-    assert "Select and load a skill (its instructions become binding)" in rendered
+    assert "Select a skill and start applying it (its instructions become binding)" in rendered
     assert "/compact" in rendered
     assert session.status.value == "completed"
 
@@ -489,63 +489,17 @@ def test_skills_command_lists_available_skills_and_empty_state(
     )
     empty_chat.run(session)
     assert "No skills found." in empty_output
-    assert "Error: Usage: /skills [load NAME]" in empty_output
+    assert "Error: Usage: /skills" in empty_output
     assert any(line.startswith("Searched:") for line in empty_output)
-
-
-def test_skills_load_appends_skill_message_and_sends_it_to_model(
-    data_dir: Path,
-    workspace: Path,
-) -> None:
-    repository = SQLiteSessionRepository(data_dir / "sessions.db")
-    session = repository.create_session(workspace)
-    registry = _skill_registry(workspace / "skills")
-    adapter = FakeModelAdapter([ModelResponse(content="Skill acknowledged")])
-    output: list[str] = []
-    chat = ChatInterface(
-        repository=repository,
-        orchestrator=AgentOrchestrator(
-            model=adapter,
-            repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
-            skills=registry,
-        ),
-        input_fn=scripted_input(iter(["/skills load demo", "Use the skill", "/exit"])),
-        output=output.append,
-        skills=registry,
-    )
-
-    chat.run(session)
-
-    skill_dir = (workspace / "skills" / "demo").resolve()
-    assert f'Skill "demo" loaded from {skill_dir}' in output
-    skill_events = [event for event in session.events if event.kind == "skill.loaded"]
-    assert len(skill_events) == 1
-    assert skill_events[0].payload == {
-        "name": "demo",
-        "path": str(skill_dir / "SKILL.md"),
-    }
-    assert "Active skill: demo (binding until another skill is loaded or /clear)" in output
-    skill_message = session.messages[1]
-    assert skill_message.role == "user"
-    assert f'Skill "demo" loaded. Skill directory: {skill_dir}' in (skill_message.content or "")
-    assert (
-        "These instructions are now active and binding for the remainder of this session."
-        in (skill_message.content or "")
-    )
-    assert "Use the demo workflow." in (skill_message.content or "")
-    assert any(
-        (message.content or "").startswith('Skill "demo" loaded.')
-        for message in adapter.requests[0][0]
-    )
-    assert session.messages[-2].content == "Use the skill"
 
 
 @pytest.mark.parametrize(
     ("commands", "active_skill"),
     [
         pytest.param(["/skills", "/exit"], None, id="no-skill-loaded"),
-        pytest.param(["/skills load demo", "/skills", "/exit"], "demo", id="skill-loaded"),
+        pytest.param(
+            ["/load-skill", "2", "/skills", "/exit"], "demo", id="skill-loaded"
+        ),
     ],
 )
 def test_skills_command_marks_only_the_active_skill(
@@ -558,7 +512,13 @@ def test_skills_command_marks_only_the_active_skill(
     session = repository.create_session(workspace)
     _skill_registry(workspace / "skills", name="alpha")
     registry = _skill_registry(workspace / "skills")
-    chat, output = _interface(repository, workspace, [], commands, skills=registry)
+    chat, output = _interface(
+        repository,
+        workspace,
+        [ModelResponse(content="Skill acknowledged")],
+        commands,
+        skills=registry,
+    )
 
     chat.run(session)
 
@@ -579,7 +539,12 @@ def test_load_skill_command_prompts_for_numbered_skill(
     session = repository.create_session(workspace)
     _skill_registry(workspace / "skills", name="alpha")
     registry = _skill_registry(workspace / "skills")
-    adapter = FakeModelAdapter([ModelResponse(content="Skill acknowledged")])
+    adapter = FakeModelAdapter(
+        [
+            ModelResponse(content="Skill started"),
+            ModelResponse(content="Skill acknowledged"),
+        ]
+    )
     output: list[str] = []
     prompts: list[str] = []
     values = iter(["/load-skill", "2", "Use the skill", "/exit"])
@@ -621,6 +586,19 @@ def test_load_skill_command_prompts_for_numbered_skill(
         in (session.messages[1].content or "")
     )
     assert "Use the demo workflow." in (session.messages[1].content or "")
+    execution_prompt = SKILL_EXECUTION_PROMPT.format(name="demo")
+    assert session.objectives == [execution_prompt, "Use the skill"]
+    assert session.messages[2].content == execution_prompt
+    assert "Skill started" in output
+    first_request = adapter.requests[0][0]
+    assert any(
+        (message.content or "").startswith('Skill "demo" loaded.')
+        for message in first_request
+    )
+    assert f"Active skill: demo\nSkill directory: {skill_dir}\n" in (
+        first_request[0].content or ""
+    )
+    assert first_request[-1].content == execution_prompt
     assert session.messages[-2].content == "Use the skill"
 
 
@@ -656,7 +634,7 @@ def test_load_skill_selection_handles_invalid_input_and_cancel(
     chat, output = _interface(
         repository,
         workspace,
-        [],
+        [ModelResponse(content="Skill started")],
         ["/load-skill", *selections, "/exit"],
         skills=registry,
     )
@@ -669,19 +647,20 @@ def test_load_skill_selection_handles_invalid_input_and_cancel(
     if expected_skill is None:
         assert loaded_events == []
         assert session.messages == []
+        assert session.objectives == []
     else:
         assert len(loaded_events) == 1
         assert loaded_events[0].payload["name"] == expected_skill
+        assert session.objectives == [SKILL_EXECUTION_PROMPT.format(name=expected_skill)]
 
 
 @pytest.mark.parametrize(
     ("inputs", "with_registry", "expected_error"),
     [
-        (["/skills load missing"], True, "Error: Skill not found: missing"),
-        (["/skills load"], True, "Error: Usage: /skills [load NAME]"),
-        (["/skills show"], True, "Error: Usage: /skills [load NAME]"),
-        (["/skills 1"], True, "Error: Usage: /skills [load NAME]"),
-        (["/skills load 1"], True, "Error: Skill not found: 1"),
+        (["/skills load demo"], True, "Error: Usage: /skills"),
+        (["/skills load"], True, "Error: Usage: /skills"),
+        (["/skills show"], True, "Error: Usage: /skills"),
+        (["/skills 1"], True, "Error: Usage: /skills"),
         (["/skills"], False, "Error: Skills are not configured."),
         (["/load-skill extra"], True, "Usage: /load-skill"),
         (["/load-skill"], False, "Error: Skills are not configured."),
@@ -710,6 +689,7 @@ def test_skills_command_errors_leave_session_unchanged(
     assert expected_error in output
     assert chat.session is not None
     assert chat.session.messages == []
+    assert [event for event in chat.session.events if event.kind == "skill.loaded"] == []
 
 
 def test_load_skill_command_empty_registry(data_dir: Path, workspace: Path) -> None:
@@ -1208,7 +1188,7 @@ def test_interactive_load_skill_uses_selector(
     chat = ChatInterface(
         repository=repository,
         orchestrator=AgentOrchestrator(
-            model=FakeModelAdapter([]),
+            model=FakeModelAdapter([ModelResponse(content="Skill started")]),
             repository=repository,
             shell=ShellTool(TrustedRootPolicy((workspace,))),
             skills=registry,
@@ -1226,7 +1206,10 @@ def test_interactive_load_skill_uses_selector(
         )
     ]
     assert any('Skill "alpha" loaded from' in line for line in console.messages)
-    assert session.objectives == []
+    assert session.objectives == [SKILL_EXECUTION_PROMPT.format(name="alpha")]
+    assert [
+        message.content for message in session.messages if message.role == "assistant"
+    ] == ["Skill started"]
     loaded_events = [event for event in session.events if event.kind == "skill.loaded"]
     assert [event.payload["name"] for event in loaded_events] == ["alpha"]
     assert console.closed is True
@@ -1262,7 +1245,66 @@ def test_interactive_load_skill_selector_cancel(
 
     assert "Skill selection cancelled." in console.messages
     assert session.messages == []
+    assert session.objectives == []
     assert [event for event in session.events if event.kind == "skill.loaded"] == []
+    assert console.closed is True
+
+
+class _SkillQueueConsole(_QueueConsole):
+    def poll(self, timeout: float) -> list[ConsoleAction]:
+        if self.step == 0:
+            self.step = 1
+            return [ConsoleAction("submit", "/load-skill")]
+        if self.step == 1:
+            assert self.adapter.started.wait(timeout=2)
+            self.step = 2
+            return [ConsoleAction("submit", "Typed while skill runs")]
+        if self.step == 2:
+            assert self.queued_counts[-1] == 1
+            self.step = 3
+            self.adapter.release.set()
+            return []
+        if self._idle_completed(objectives=2):
+            self.step = 4
+            return [ConsoleAction("exit")]
+        return []
+
+    def select(self, prompt: str, options: list[tuple[str, str]]) -> int | None:
+        return 0
+
+
+def test_interactive_skill_objective_starts_and_queues_typed_prompts(
+    data_dir: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    workspace = data_dir / "ws"
+    workspace.mkdir()
+    session = repository.create_session(workspace)
+    registry = _skill_registry(workspace / "skills", name="alpha")
+    adapter = _BlockingAdapter()
+    console = _SkillQueueConsole(adapter, session, {})
+    chat = ChatInterface(
+        repository=repository,
+        orchestrator=AgentOrchestrator(
+            model=adapter,
+            repository=repository,
+            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            skills=registry,
+        ),
+        interactive_console=console,
+        skills=registry,
+    )
+
+    chat.run(session)
+
+    assert session.objectives == [
+        SKILL_EXECUTION_PROMPT.format(name="alpha"),
+        "Typed while skill runs",
+    ]
+    assert any("Queued (1): Typed while skill runs" in line for line in console.messages)
+    assert console.queued_counts[-1] == 0
+    assert console.busy_states[0] is True
+    assert console.busy_states[-1] is False
     assert console.closed is True
 
 
