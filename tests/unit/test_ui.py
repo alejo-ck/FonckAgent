@@ -4,6 +4,8 @@ import pytest
 
 from fonck_agent.orchestrator import ProgressEvent
 from fonck_agent.ui import (
+    FINAL_RESPONSE_STYLE,
+    SKILL_NAME_STYLE,
     PlainPresenter,
     RichPresenter,
     StatusSnapshot,
@@ -97,6 +99,64 @@ def test_plain_presenter_routes_messages_and_status() -> None:
     assert messages == ["hello"]
     assert len(statuses) == 1
     assert statuses[0] == render_status(_snapshot())
+
+
+def test_plain_presenter_prints_final_response_without_ansi() -> None:
+    messages: list[str] = []
+    presenter = PlainPresenter(messages.append)
+
+    presenter.print_final("Task done")
+
+    assert messages == ["Task done"]
+
+
+def test_rich_presenter_styles_final_response() -> None:
+    class FakeConsole:
+        def __init__(self) -> None:
+            self.printed: list[object] = []
+
+        def print(self, renderable: object) -> None:
+            self.printed.append(renderable)
+
+    presenter = RichPresenter(io.StringIO())
+    fake_console = FakeConsole()
+    presenter._console = fake_console
+
+    presenter.print_final("Task done")
+
+    assert len(fake_console.printed) == 1
+    rendered = fake_console.printed[0]
+    assert rendered.plain == "Task done"
+    assert rendered.style == FINAL_RESPONSE_STYLE
+
+
+def test_plain_presenter_prefers_plain_skill_listing() -> None:
+    messages: list[str] = []
+    presenter = PlainPresenter(messages.append)
+
+    presenter.print_skill("alpha", "Demo skill", prefix="1. ")
+
+    assert messages == ["1. alpha - Demo skill"]
+
+
+def test_rich_presenter_highlights_skill_names() -> None:
+    class FakeConsole:
+        def __init__(self) -> None:
+            self.printed: list[object] = []
+
+        def print(self, renderable: object) -> None:
+            self.printed.append(renderable)
+
+    presenter = RichPresenter(io.StringIO())
+    fake_console = FakeConsole()
+    presenter._console = fake_console
+
+    presenter.print_skill("alpha", "Demo skill", prefix="1. ")
+
+    rendered = fake_console.printed[0]
+    assert rendered.plain == "1. alpha - Demo skill"
+    styles = [span.style for span in rendered.spans]
+    assert SKILL_NAME_STYLE in styles
 
 
 def test_create_presenter_falls_back_to_plain_when_not_a_tty() -> None:

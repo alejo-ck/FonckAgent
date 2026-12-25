@@ -1,3 +1,6 @@
+import sys
+import threading
+from collections import deque
 from collections.abc import Callable, Iterator
 
 import typer
@@ -14,7 +17,8 @@ from fonck_agent.sessions.repository import (
     SessionStorageError,
     SQLiteSessionRepository,
 )
-from fonck_agent.skills import SkillError, SkillRegistry
+from fonck_agent.skills import Skill, SkillError, SkillRegistry
+from fonck_agent.terminal import ConsoleAction, InteractiveConsole, TerminalConsole
 from fonck_agent.tools.shell import ShellRequest
 from fonck_agent.ui import (
     ChatPresenter,
@@ -32,11 +36,19 @@ HELP_TEXT = """Commands:
   /models select PROVIDER MODEL  Select the active LLM provider and model
   /skills               List available skills
   /skills load NAME     Load a skill into the conversation
+  /load-skill           Select and load a skill interactively
   /compact              Compact conversation context now
   /clear                Start a new session (old session stays resumable)
   /help                 Show this help
   /exit                 Save and exit
-Any other input starts a new objective in the current session."""
+Any other input starts a new objective in the current session.
+
+Input keys:
+  Up / Down             Browse previous prompts
+  Left / Right          Move the cursor
+  Ctrl+G or Ctrl+Q      Clear queued prompts while an objective is running
+  Ctrl+C / Ctrl+D       Clear the queue while working; exit when idle on an empty prompt
+While an objective runs, keep typing and press Enter to queue prompts."""
 
 
 class ChatInterface:
@@ -50,6 +62,7 @@ class ChatInterface:
         presenter: ChatPresenter | None = None,
         model_label: str | None = None,
         skills: SkillRegistry | None = None,
+        interactive_console: InteractiveConsole | None = None,
     ) -> None:
         self.repository = repository
         self.orchestrator = orchestrator
@@ -58,11 +71,22 @@ class ChatInterface:
         self.presenter = presenter or PlainPresenter(lambda message: self.output(message))
         self.model_label = model_label
         self.skills = skills
+        self._interactive_console_override = interactive_console
+        self._console: InteractiveConsole | None = None
+        self._queue: deque[str] = deque()
+        self._worker: threading.Thread | None = None
+        self._worker_errors: list[str] = []
+        self._interactive_exit = False
         self.session: Session | None = None
 
     def run(self, session: Session) -> None:
-        self._activate(session)
+        console = self._interactive_console_override or self._auto_interactive_console()
+        if console is not None:
+            self._run_interactive(session, console)
+            return
         try:
+            if self._activate(session):
+                self._resume_active()
             while self.session is not None:
                 self.presenter.suspend()
                 try:
@@ -81,6 +105,13 @@ class ChatInterface:
         finally:
             self._shutdown()
 
+    def _auto_interactive_console(self) -> InteractiveConsole | None:
+        if self.input_fn is not input:
+            return None
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return None
+        return TerminalConsole()
+
     def _shutdown(self) -> None:
         try:
             if self.session is not None:
@@ -91,14 +122,14 @@ class ChatInterface:
                 self.presenter.print(f"Session: {self.session.id}")
                 self.presenter.print(f"Resume with: fonck resume {self.session.id}")
 
-    def _activate(self, session: Session) -> None:
+    def _activate(self, session: Session) -> bool:
         self.session = session
         self.presenter.print(f"Session: {session.id}")
         self.presenter.print(f"Workspace: {session.workspace}")
         if session.objectives and session.status is SessionStatus.ACTIVE:
-            self._resume_active()
-            return
+            return True
         self._update_status()
+        return False
 
     def _clear(self) -> None:
         assert self.session is not None
@@ -139,6 +170,72 @@ class ChatInterface:
             return
         self._load_skill(name.strip())
 
+    def _handle_load_skill(self, argument: str) -> None:
+        if argument:
+            self.presenter.print("Usage: /load-skill")
+            return
+        if self.skills is None:
+            self.presenter.print("Error: Skills are not configured.")
+            return
+        skills = self.skills.list_skills()
+        if not skills:
+            self.presenter.print("No skills found.")
+            roots = ", ".join(str(root) for root in self.skills.roots)
+            self.presenter.print(f"Searched: {roots}")
+            return
+        if self._console is not None:
+            options = [(skill.name, skill.description) for skill in skills]
+            selected = self._console.select("Select a skill to load:", options)
+            if selected is None:
+                self.presenter.print("Skill selection cancelled.")
+                return
+            self._load_skill(skills[selected].name)
+            return
+        for index, skill in enumerate(skills, start=1):
+            self.presenter.print_skill(
+                skill.name,
+                skill.description,
+                prefix=f"{index}. ",
+            )
+        self._prompt_skill_selection(skills)
+
+    def _prompt_skill_selection(self, skills: list[Skill]) -> None:
+        prompt = f"Select a skill by number (1-{len(skills)}, or 0 to cancel):"
+        while True:
+            self.presenter.suspend()
+            try:
+                selection = self.input_fn(prompt)
+            except (EOFError, KeyboardInterrupt):
+                self.presenter.print("")
+                return
+            finally:
+                self.presenter.resume()
+            if self._resolve_skill_selection(selection, skills):
+                return
+
+    def _resolve_skill_selection(self, text: str, skills: list[Skill]) -> bool:
+        token = text.strip()
+        if token in {"", "0"} or token.lower() == "cancel":
+            self.presenter.print("Skill selection cancelled.")
+            return True
+        try:
+            number = int(token)
+        except ValueError:
+            self.presenter.print(
+                f"Error: Enter a skill number from 1 to {len(skills)}, "
+                "or 0 to cancel."
+            )
+            return False
+        if number < 1 or number > len(skills):
+            available = "1" if len(skills) == 1 else f"1-{len(skills)}"
+            self.presenter.print(
+                f"Error: Skill number {number} is out of range "
+                f"(available: {available})."
+            )
+            return False
+        self._load_skill(skills[number - 1].name)
+        return True
+
     def _list_skills(self) -> None:
         assert self.skills is not None
         skills = self.skills.list_skills()
@@ -148,7 +245,7 @@ class ChatInterface:
             self.presenter.print(f"Searched: {roots}")
             return
         for skill in skills:
-            self.presenter.print(f"{skill.name} - {skill.description}")
+            self.presenter.print_skill(skill.name, skill.description)
 
     def _load_skill(self, name: str) -> None:
         assert self.skills is not None and self.session is not None
@@ -187,6 +284,8 @@ class ChatInterface:
             self._resume(argument.strip())
         elif command == "/skills":
             self._handle_skills(argument.strip())
+        elif command == "/load-skill":
+            self._handle_load_skill(argument.strip())
         elif command == "/compact":
             self._handle_compact(argument.strip())
         elif command == "/clear":
@@ -227,7 +326,125 @@ class ChatInterface:
         except SessionNotFoundError:
             self.presenter.print(f"Session not found: {session_id}")
             return
-        self._activate(session)
+        needs_resume = self._activate(session)
+        if needs_resume:
+            if self._console is not None:
+                self._start_interactive_worker(None)
+            else:
+                self._resume_active()
+
+    def _run_interactive(self, session: Session, console: InteractiveConsole) -> None:
+        previous_presenter = self.presenter
+        self._console = console
+        self.presenter = console
+        self._interactive_exit = False
+        self._queue.clear()
+        self._worker = None
+        self._worker_errors = []
+        console.start()
+        try:
+            needs_resume = self._activate(session)
+            if needs_resume:
+                self._start_interactive_worker(None)
+            while not self._interactive_exit:
+                for action in console.poll(0.05):
+                    self._handle_console_action(action)
+                    if self._interactive_exit:
+                        break
+                if self._interactive_exit:
+                    break
+                if self._worker is not None and not self._worker.is_alive():
+                    self._finish_interactive_worker()
+                if self._worker is None and self._queue and not self._interactive_exit:
+                    next_text = self._queue.popleft()
+                    console.set_queued(len(self._queue))
+                    self._handle_interactive_input(next_text)
+        finally:
+            if self._worker is not None and self._worker.is_alive():
+                console.close()
+                self._worker.join()
+                self._worker = None
+            self._queue.clear()
+            console.set_queued(0)
+            self._console = None
+            self._shutdown()
+            self.presenter = previous_presenter
+
+    def _handle_console_action(self, action: ConsoleAction) -> None:
+        if action.kind == "exit":
+            self._interactive_exit = True
+            return
+        if action.kind == "clear_queue":
+            self._clear_queued()
+            return
+        text = action.text.strip()
+        if not text:
+            return
+        if self._worker is not None:
+            self._queue.append(text)
+            assert self._console is not None
+            self._console.set_queued(len(self._queue))
+            self._console.print(f"Queued ({len(self._queue)}): {text}")
+            return
+        self._handle_interactive_input(text)
+
+    def _clear_queued(self) -> None:
+        assert self._console is not None
+        count = len(self._queue)
+        self._queue.clear()
+        self._console.set_queued(0)
+        if count:
+            self._console.print(f"Cleared {count} queued prompt(s).")
+        else:
+            self._console.print("No queued prompts to cancel.")
+
+    def _handle_interactive_input(self, text: str) -> None:
+        if text.startswith("/"):
+            if self._handle_command(text):
+                self._queue.clear()
+                if self._console is not None:
+                    self._console.set_queued(0)
+                self._interactive_exit = True
+            return
+        self._start_interactive_worker(text)
+
+    def _start_interactive_worker(self, objective: str | None) -> None:
+        assert self.session is not None
+        assert self._console is not None
+        session = self.session
+        errors: list[str] = []
+
+        def run() -> None:
+            try:
+                self.orchestrator.run(
+                    session,
+                    objective,
+                    approval_handler=self._approve,
+                    progress_handler=self._on_progress,
+                )
+            except (OrchestrationError, SessionStorageError) as exc:
+                errors.append(str(exc))
+
+        worker = threading.Thread(target=run, name="fonck-objective", daemon=True)
+        self._worker = worker
+        self._worker_errors = errors
+        self._console.set_busy(True)
+        worker.start()
+
+    def _finish_interactive_worker(self) -> None:
+        worker = self._worker
+        if worker is None:
+            return
+        worker.join()
+        self._worker = None
+        assert self._console is not None
+        self._console.set_busy(False)
+        errors = self._worker_errors
+        self._worker_errors = []
+        if errors:
+            self._console.print(f"Error: {errors[0]}")
+            return
+        self._show_final_response()
 
     def _resume_active(self) -> None:
         assert self.session is not None
@@ -295,7 +512,11 @@ class ChatInterface:
                 ),
                 "",
             )
-            self.presenter.print(response)
+            print_final = getattr(self.presenter, "print_final", None)
+            if callable(print_final):
+                print_final(response)
+            else:
+                self.presenter.print(response)
             usage = self.session.usage
             self.presenter.print(
                 f"Tokens: {usage.total_tokens}; cache hits: {usage.cache_hit_tokens}; "
@@ -303,6 +524,8 @@ class ChatInterface:
             )
 
     def _approve(self, request: ShellRequest) -> bool:
+        if self._console is not None:
+            return self._console.approve(request)
         self.presenter.suspend()
         try:
             self.presenter.print(f"Command: {request.command}")

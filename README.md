@@ -74,7 +74,8 @@ In-chat commands:
 | `/resume SESSION_ID` | Switch to and resume a saved session |
 | `/models select PROVIDER MODEL` | Set the active LLM provider and model |
 | `/skills` | List discovered skills |
-| `/skills load NAME` | Load a skill into the conversation |
+| `/skills load NAME` | Load a skill by name into the conversation |
+| `/load-skill` | Open an interactive selector and load the chosen skill |
 | `/compact` | Compact conversation context now |
 | `/clear` | Start a new session in the same workspace (the old session stays resumable) |
 | `/help` | Show in-chat help |
@@ -89,24 +90,37 @@ uv run fonck resume SESSION_ID
 
 An interrupted objective continues from its persisted next action. Resuming a completed session preserves its history and accepts another objective. `fonck sessions` does not require an API key.
 
+### Prompt editing and queueing
+
+The interactive prompt supports line editing and history:
+
+- `Up` / `Down` browse previously submitted prompts (the prompt you were typing is restored when you return past the newest entry).
+- `Left` / `Right`, `Home` / `End`, `Backspace` / `Delete`, and `Ctrl+A` / `Ctrl+E` / `Ctrl+U` / `Ctrl+K` / `Ctrl+W` edit the current line.
+- While an objective is running, the `fonck>` prompt stays visible and editable. Type another prompt and press Enter to queue it; multiple prompts are executed in FIFO order after the current objective finishes (queued slash commands run the same way).
+- The hint below the prompt shows the number of queued prompts. Clear the queue with `Ctrl+G` or `Ctrl+Q`. `Ctrl+C` and `Ctrl+D` also clear the queue while an objective is running. At an idle empty prompt, `Ctrl+C` or `Ctrl+D` exits the chat.
+- macOS `Cmd+C` / `Cmd+D` are normally handled by Terminal.app itself, so use the Control shortcuts above; `Alt+C` / `Alt+D` are also recognized when your terminal sends Meta/Option.
+- If a command needs shell approval, the prompt changes to `Approve? [y/N]`; answer `y` or `n` and press Enter to continue. Any partially typed queued prompt is preserved.
+
 ### Progress and status bar
 
 While an objective runs, chat prints progress lines such as:
 
 ```text
-[iter 1/100] requesting deepseek-api/deepseek-flash…
-[iter 1/100] running shell: python -m pytest -q
-[iter 1/100] shell finished (exit 0, 0.42s)
-[iter 2/100] model response received (1840 tokens)
+[iter 1/1000] requesting deepseek-api/deepseek-flash…
+[iter 1/1000] running shell: python -m pytest -q
+[iter 1/1000] shell finished (exit 0, 0.42s)
+[iter 2/1000] model response received (1840 tokens)
 ```
 
 A one-line status summary is refreshed on every progress event and after each model response:
 
 ```text
-session 6f1c… | deepseek-api/deepseek-flash | iter 2/100 | ctx 12,340/64,000 (19%) | objective 18,900/100,000 (19%) | session total 45,600
+session 6f1c… | deepseek-api/deepseek-flash | iter 42/1000 | ctx 12,340/64,000 (19%) | objective 1,890,000/10,000,000 (19%) | session total 2,450,000
 ```
 
-Fields: session id, active provider/model, current iteration (`N/M`), estimated context tokens against `context_limit_tokens` (same basis as compaction), objective tokens against `token_budget`, and cumulative session tokens. On a TTY, Rich updates the status line in place while an objective runs; while waiting for input it leaves the latest status line directly above the `fonck>` prompt (live rendering is suspended before reading input so typing is never overwritten). Shell approval prompts also suspend live rendering and restore it afterwards. When stdout is not a TTY (pipes, redirects, tests), each update prints the rendered status line once.
+Fields: session id, active provider/model, current iteration (`N/M`), estimated context tokens against `context_limit_tokens` (same basis as compaction), objective tokens against `token_budget`, and cumulative session tokens. On a TTY, the status line, editable prompt, and queue hint stay anchored at the bottom of the terminal while progress lines are written above them. Shell approval temporarily switches the prompt to `Approve? [y/N]` and restores the normal prompt afterwards. When stdout is not a TTY (pipes, redirects, tests), each update prints the rendered status line once.
+
+When an objective completes, the final assistant response is rendered in bold bright green on a TTY so it stands out from progress lines; non-TTY output remains plain text.
 
 ### Exit session id
 
@@ -145,11 +159,12 @@ When skills are available, the system prompt lists them and the model can call t
 
 | Command | Behavior |
 |---|---|
-| `/skills` | List discovered skills (`name - description`) |
-| `/skills load NAME` | Append the skill instructions to the conversation as a user message |
+| `/skills` | List discovered skills |
+| `/skills load NAME` | Append a skill's instructions to the conversation as a user message |
+| `/load-skill` | Open an interactive selector, choose a skill, and load it |
 | `/compact` | Summarize older messages now (manual context compaction) |
 
-Both `/skills load NAME` and the `load_skill` tool record a `skill.loaded` event (name and path). Skills are instructions only; no skill code is executed.
+In the terminal, `/load-skill` opens a selector: use Up/Down to highlight a skill and Enter to load it, type a number for quick selection, or press Ctrl+C to cancel. In non-interactive mode it falls back to a numbered prompt. `/skills load NAME`, `/load-skill`, and the `load_skill` tool record a `skill.loaded` event (name and path). Skills are instructions only; no skill code is executed.
 
 ## Context compaction
 
@@ -212,11 +227,13 @@ Defaults:
 |---|---|
 | DeepSeek request timeout | 60 seconds |
 | Transient network/429/5xx retries | 2 |
-| Model/tool iterations per objective | 100 |
-| Token budget per objective | 100,000 |
+| Model/tool iterations per objective | 1,000 |
+| Token budget per objective | 10,000,000 |
 | Repeated action cycles before circuit breaker | 3 |
 
 Retries use exponential backoff and respect `Retry-After`. Each limit can be set in `~/.fonck/config.toml` with `request_timeout_seconds`, `max_retries`, `max_iterations`, `token_budget`, and `loop_repetition_limit`.
+
+The default budgets are intentionally generous for long coding and refactoring objectives. `max_iterations` is 10× the earlier value, while `token_budget` is scaled further because every model call resends conversation context, so a practical long-task average is around 10,000 tokens per iteration rather than 1,000. Most objectives finish far below these ceilings; the loop circuit breaker still stops repetitive behavior early, and either budget can be lowered in `~/.fonck/config.toml` if you want tighter cost or runtime control.
 
 `max_iterations` is a high emergency ceiling. To stop unproductive loops sooner, the orchestrator fingerprints each model response's tool-call action (tool names plus canonicalized arguments) within the current objective, including across pause/resume. When the same action or action cycle repeats `loop_repetition_limit` times (default `3`, meaning more than twice), the circuit breaker opens before the repeated action executes again: the objective fails with `Repetitive loop detected…`, records a `loop.detected` event followed by an `error` event, and leaves the session failed for inspection or a fresh objective. Repetition history is reconstructed from persisted events, so resuming a paused objective keeps the same guard state.
 

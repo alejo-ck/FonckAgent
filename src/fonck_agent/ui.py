@@ -10,6 +10,11 @@ from rich.text import Text
 from fonck_agent.orchestrator import ProgressEvent
 
 OutputFunction = Callable[[str], None]
+FINAL_RESPONSE_STYLE = "bold bright_green"
+FINAL_RESPONSE_ANSI = "\x1b[1;92m"
+SKILL_NAME_STYLE = "bold bright_cyan"
+SKILL_NAME_ANSI = "\x1b[1;96m"
+ANSI_RESET = "\x1b[0m"
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +70,16 @@ def format_progress(event: ProgressEvent, *, model_label: str | None = None) -> 
 class ChatPresenter(Protocol):
     def print(self, message: str) -> None: ...
 
+    def print_final(self, message: str) -> None: ...
+
+    def print_skill(
+        self,
+        name: str,
+        description: str,
+        *,
+        prefix: str = "",
+    ) -> None: ...
+
     def update_status(self, snapshot: StatusSnapshot) -> None: ...
 
     def suspend(self) -> None: ...
@@ -86,6 +101,18 @@ class PlainPresenter:
 
     def print(self, message: str) -> None:
         self._output(message)
+
+    def print_final(self, message: str) -> None:
+        self.print(message)
+
+    def print_skill(
+        self,
+        name: str,
+        description: str,
+        *,
+        prefix: str = "",
+    ) -> None:
+        self.print(f"{prefix}{name} - {description}")
 
     def update_status(self, snapshot: StatusSnapshot) -> None:
         self._latest = snapshot
@@ -109,10 +136,31 @@ class RichPresenter:
         self._suspended = False
 
     def print(self, message: str) -> None:
+        self._print(message)
+
+    def print_final(self, message: str) -> None:
+        self._print(Text(message, style=FINAL_RESPONSE_STYLE))
+
+    def print_skill(
+        self,
+        name: str,
+        description: str,
+        *,
+        prefix: str = "",
+    ) -> None:
+        self._print(
+            Text.assemble(
+                prefix,
+                (name, SKILL_NAME_STYLE),
+                f" - {description}",
+            )
+        )
+
+    def _print(self, renderable: object) -> None:
         if self._live is not None and not self._suspended:
-            self._live.console.print(message)
+            self._live.console.print(renderable)
         else:
-            self._console.print(message)
+            self._console.print(renderable)
 
     def update_status(self, snapshot: StatusSnapshot) -> None:
         self._latest = snapshot
