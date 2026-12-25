@@ -1,6 +1,28 @@
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 
+from fonck_agent.compaction import (
+    CompactionError,
+    CompactionResult,
+    compact,
+    estimate_context_tokens,
+    needs_compaction,
+)
+from fonck_agent.config import (
+    DEFAULT_AUTO_COMPACTION,
+    DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES,
+    DEFAULT_COMPACTION_THRESHOLD_PERCENT,
+    DEFAULT_CONTEXT_LIMIT_TOKENS,
+    DEFAULT_LOOP_REPETITION_LIMIT,
+    DEFAULT_MAX_ITERATIONS,
+    DEFAULT_TOKEN_BUDGET,
+)
+from fonck_agent.loop_guard import (
+    ActionFingerprint,
+    LoopDetection,
+    find_repetitive_loop,
+    payload_action_fingerprint,
+)
 from fonck_agent.models.base import (
     ChatMessage,
     ModelAdapter,
@@ -8,22 +30,48 @@ from fonck_agent.models.base import (
     ModelResponse,
     TokenUsage,
     ToolCall,
+    ToolDefinition,
 )
 from fonck_agent.sessions.models import Session, SessionStatus
 from fonck_agent.sessions.repository import SQLiteSessionRepository
+from fonck_agent.skills import SkillRegistry
 from fonck_agent.tools.shell import (
     SHELL_TOOL_DEFINITION,
     ShellRequest,
     ShellRequestError,
+    ShellResult,
     ShellTool,
     record_shell_audit,
 )
+from fonck_agent.tools.skills import SKILL_TOOL_DEFINITION, SkillTool
 
 SYSTEM_PROMPT = (
     "You are FonckAgent, a general-purpose coding and task assistant. "
     "Use the shell tool when local actions are needed, inspect results, and provide a concise final answer."
 )
 ApprovalHandler = Callable[[ShellRequest], bool]
+
+
+@dataclass(frozen=True, slots=True)
+class ProgressEvent:
+    phase: str
+    iteration: int
+    max_iterations: int
+    objective_tokens: int
+    token_budget: int
+    message: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectiveProgress:
+    iterations: int
+    objective_tokens: int
+    token_budget: int
+    context_tokens: int
+    context_limit_tokens: int
+
+
+ProgressHandler = Callable[[ProgressEvent], None]
 
 
 class OrchestrationError(RuntimeError):
@@ -37,14 +85,27 @@ class AgentOrchestrator:
         model: ModelAdapter,
         repository: SQLiteSessionRepository,
         shell: ShellTool,
-        max_iterations: int = 8,
-        token_budget: int = 100_000,
+        max_iterations: int = DEFAULT_MAX_ITERATIONS,
+        token_budget: int = DEFAULT_TOKEN_BUDGET,
+        loop_repetition_limit: int = DEFAULT_LOOP_REPETITION_LIMIT,
+        context_limit_tokens: int = DEFAULT_CONTEXT_LIMIT_TOKENS,
+        auto_compaction: bool = DEFAULT_AUTO_COMPACTION,
+        compaction_threshold_percent: int = DEFAULT_COMPACTION_THRESHOLD_PERCENT,
+        compaction_keep_recent_messages: int = DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES,
+        skills: SkillRegistry | None = None,
     ) -> None:
         self.model = model
         self.repository = repository
         self.shell = shell
         self.max_iterations = max_iterations
         self.token_budget = token_budget
+        self.loop_repetition_limit = loop_repetition_limit
+        self.context_limit_tokens = context_limit_tokens
+        self.auto_compaction = auto_compaction
+        self.compaction_threshold_percent = compaction_threshold_percent
+        self.compaction_keep_recent_messages = compaction_keep_recent_messages
+        self.skills = skills
+        self.skill_tool = SkillTool(skills) if skills is not None else None
 
     def run(
         self,
@@ -52,9 +113,10 @@ class AgentOrchestrator:
         objective: str | None = None,
         *,
         approval_handler: ApprovalHandler | None = None,
+        progress_handler: ProgressHandler | None = None,
     ) -> Session:
         try:
-            return self._run(session, objective, approval_handler)
+            return self._run(session, objective, approval_handler, progress_handler)
         except OrchestrationError:
             raise
         except (ModelError, ShellRequestError) as exc:
@@ -66,6 +128,7 @@ class AgentOrchestrator:
         session: Session,
         objective: str | None,
         approval_handler: ApprovalHandler | None,
+        progress_handler: ProgressHandler | None,
     ) -> Session:
         if objective is not None:
             self._start_objective(session, objective)
@@ -73,15 +136,46 @@ class AgentOrchestrator:
             return session
         while True:
             if session.next_action == "model":
-                response = self._generate(session)
+                response = self._generate(session, progress_handler)
                 if not response.tool_calls:
                     return session
                 continue
             if session.next_action.startswith(("tool:", "approval:")):
-                if not self._advance_tool(session, approval_handler):
+                if not self._advance_tool(session, approval_handler, progress_handler):
                     return session
                 continue
             raise OrchestrationError(f"Unknown orchestration state: {session.next_action}")
+
+    def objective_progress(self, session: Session) -> ObjectiveProgress:
+        usage_at_start, iterations = self._objective_progress(session)
+        return ObjectiveProgress(
+            iterations=iterations,
+            objective_tokens=max(session.usage.total_tokens - usage_at_start, 0),
+            token_budget=self.token_budget,
+            context_tokens=estimate_context_tokens(session),
+            context_limit_tokens=self.context_limit_tokens,
+        )
+
+    def compact_session(self, session: Session) -> CompactionResult:
+        if session.next_action not in {"model", "completed"}:
+            raise OrchestrationError(
+                "Cannot compact while an objective is pending; "
+                "approve or finish pending tools first"
+            )
+        try:
+            result = compact(session, self.model, self.compaction_keep_recent_messages)
+        except CompactionError as exc:
+            raise OrchestrationError(f"Context compaction failed: {exc}") from exc
+        if result.compacted:
+            session.usage = _add_usage(session.usage, result.usage)
+            self.repository.append_event(
+                session,
+                "context.compacted",
+                _compaction_payload(result),
+            )
+        else:
+            self.repository.save_session(session)
+        return result
 
     def _start_objective(self, session: Session, objective: str) -> None:
         if not objective.strip():
@@ -91,7 +185,7 @@ class AgentOrchestrator:
         ):
             raise OrchestrationError("Cannot start a new objective while another is pending")
         if not any(message.role == "system" for message in session.messages):
-            session.messages.insert(0, ChatMessage(role="system", content=SYSTEM_PROMPT))
+            session.messages.insert(0, ChatMessage(role="system", content=self._system_prompt()))
         session.status = SessionStatus.ACTIVE
         session.next_action = "model"
         session.objectives.append(objective)
@@ -102,7 +196,11 @@ class AgentOrchestrator:
             {"content": objective, "usage_at_start": session.usage.total_tokens},
         )
 
-    def _generate(self, session: Session) -> ModelResponse:
+    def _generate(
+        self,
+        session: Session,
+        progress_handler: ProgressHandler | None,
+    ) -> ModelResponse:
         usage_at_start, iterations = self._objective_progress(session)
         if iterations >= self.max_iterations:
             self._fail(session, "Maximum model iterations exceeded")
@@ -110,7 +208,16 @@ class AgentOrchestrator:
         if session.usage.total_tokens - usage_at_start >= self.token_budget:
             self._fail(session, "Objective token budget exceeded")
             raise OrchestrationError("Objective token budget exceeded")
-        response = self.model.generate(session.messages, (SHELL_TOOL_DEFINITION,))
+        iteration = iterations + 1
+        self._maybe_compact(session, iteration, progress_handler)
+        self._emit(
+            session,
+            progress_handler,
+            "model.request",
+            iteration=iteration,
+            message="requesting model response",
+        )
+        response = self.model.generate(session.messages, self._tool_definitions())
         session.usage = _add_usage(session.usage, response.usage)
         session.messages.append(
             ChatMessage(
@@ -137,18 +244,91 @@ class AgentOrchestrator:
             self.repository.append_event(
                 session, "final_response", {"content": response.content}
             )
+        self._emit(
+            session,
+            progress_handler,
+            "model.response",
+            iteration=iteration,
+            message=f"model response received ({response.usage.total_tokens} tokens)",
+        )
+        if response.tool_calls:
+            detection = self._repetitive_loop(session)
+            if detection is not None:
+                self.repository.append_event(
+                    session, "loop.detected", detection.payload()
+                )
+                self._fail(session, detection.message)
+                raise OrchestrationError(detection.message)
         return response
+
+    def _maybe_compact(
+        self,
+        session: Session,
+        iteration: int,
+        progress_handler: ProgressHandler | None,
+    ) -> None:
+        if not self.auto_compaction or session.next_action != "model":
+            return
+        if not needs_compaction(
+            session,
+            self.compaction_threshold_percent,
+            self.context_limit_tokens,
+        ):
+            return
+        self._emit(session, progress_handler, "compaction.start", iteration=iteration)
+        try:
+            result = compact(session, self.model, self.compaction_keep_recent_messages)
+        except CompactionError as exc:
+            message = f"Context compaction failed: {exc}"
+            self._fail(session, message)
+            raise OrchestrationError(message) from exc
+        if result.compacted:
+            session.usage = _add_usage(session.usage, result.usage)
+            self.repository.append_event(
+                session,
+                "context.compacted",
+                _compaction_payload(result),
+            )
+            message = (
+                f"context compacted ({result.replaced_messages} messages summarized)"
+            )
+        else:
+            self.repository.save_session(session)
+            message = "nothing to compact"
+        self._emit(
+            session,
+            progress_handler,
+            "compaction.finish",
+            iteration=iteration,
+            message=message,
+        )
 
     def _advance_tool(
         self,
         session: Session,
         approval_handler: ApprovalHandler | None,
+        progress_handler: ProgressHandler | None,
     ) -> bool:
         call = _next_pending_tool(session)
         if call is None:
             session.next_action = "model"
             self.repository.save_session(session)
             return True
+        if call.name == SHELL_TOOL_DEFINITION.name:
+            return self._advance_shell_tool(session, call, approval_handler, progress_handler)
+        if call.name == SKILL_TOOL_DEFINITION.name and self.skill_tool is not None:
+            return self._advance_skill_tool(session, call, progress_handler)
+        message = f"Unsupported tool: {call.name}"
+        self._fail(session, message)
+        raise OrchestrationError(message)
+
+    def _advance_shell_tool(
+        self,
+        session: Session,
+        call: ToolCall,
+        approval_handler: ApprovalHandler | None,
+        progress_handler: ProgressHandler | None,
+    ) -> bool:
         request = self.shell.create_request(call, session.workspace)
         decision = self.shell.policy.evaluate(request.working_directory)
         approved = True if decision.auto_approved else None
@@ -161,6 +341,12 @@ class AgentOrchestrator:
             return False
         session.next_action = f"tool:{call.id}"
         self.repository.save_session(session)
+        self._emit(
+            session,
+            progress_handler,
+            "tool.start",
+            message=f"running shell: {request.command}",
+        )
         result = self.shell.execute(request, approved=approved)
         session.messages.append(
             ChatMessage(
@@ -172,7 +358,70 @@ class AgentOrchestrator:
         next_call = _next_pending_tool(session)
         session.next_action = f"tool:{next_call.id}" if next_call else "model"
         record_shell_audit(self.repository, session, request, result)
+        self._emit(
+            session,
+            progress_handler,
+            "tool.finish",
+            message=f"shell finished ({_shell_outcome(result)})",
+        )
         return True
+
+    def _advance_skill_tool(
+        self,
+        session: Session,
+        call: ToolCall,
+        progress_handler: ProgressHandler | None,
+    ) -> bool:
+        assert self.skill_tool is not None
+        skill_name = str(call.arguments.get("name", "")).strip()
+        self._emit(
+            session,
+            progress_handler,
+            "tool.start",
+            message=f"loading skill: {skill_name}",
+        )
+        content, skill = self.skill_tool.handle(call.arguments)
+        session.messages.append(
+            ChatMessage(role="tool", content=content, tool_call_id=call.id)
+        )
+        next_call = _next_pending_tool(session)
+        session.next_action = f"tool:{next_call.id}" if next_call else "model"
+        if skill is not None:
+            self.repository.append_event(
+                session,
+                "skill.loaded",
+                {
+                    "name": skill.name,
+                    "path": str(skill.path),
+                    "tool_call_id": call.id,
+                },
+            )
+        else:
+            self.repository.save_session(session)
+        message = (
+            f"skill loaded: {skill.name}" if skill is not None else "skill load failed"
+        )
+        self._emit(session, progress_handler, "tool.finish", message=message)
+        return True
+
+    def _system_prompt(self) -> str:
+        if self.skills is None:
+            return SYSTEM_PROMPT
+        skills = self.skills.list_skills()
+        if not skills:
+            return SYSTEM_PROMPT
+        lines = ["", "", "Available skills:"]
+        lines.extend(f"- {skill.name} - {skill.description}" for skill in skills)
+        lines.append(
+            "When a skill applies to the current objective, call the load_skill tool "
+            "with its name before following the skill instructions."
+        )
+        return SYSTEM_PROMPT + "\n".join(lines)
+
+    def _tool_definitions(self) -> tuple[ToolDefinition, ...]:
+        if self.skill_tool is None:
+            return (SHELL_TOOL_DEFINITION,)
+        return (SHELL_TOOL_DEFINITION, SKILL_TOOL_DEFINITION)
 
     def _persist_request_once(
         self,
@@ -200,20 +449,57 @@ class AgentOrchestrator:
             },
         )
 
+    def _emit(
+        self,
+        session: Session,
+        progress_handler: ProgressHandler | None,
+        phase: str,
+        *,
+        iteration: int | None = None,
+        message: str = "",
+    ) -> None:
+        if progress_handler is None:
+            return
+        usage_at_start, completed = self._objective_progress(session)
+        progress_handler(
+            ProgressEvent(
+                phase=phase,
+                iteration=iteration if iteration is not None else max(completed, 1),
+                max_iterations=self.max_iterations,
+                objective_tokens=max(session.usage.total_tokens - usage_at_start, 0),
+                token_budget=self.token_budget,
+                message=message,
+            )
+        )
+
     def _objective_progress(self, session: Session) -> tuple[int, int]:
-        objective_sequence = 0
-        usage_at_start = 0
-        for event in reversed(session.events):
-            if event.kind == "objective":
-                objective_sequence = event.sequence or 0
-                usage_at_start = event.payload.get("usage_at_start", 0)
-                break
+        objective_sequence, usage_at_start = self._objective_start(session)
         iterations = sum(
             event.kind == "model.response"
             and (event.sequence or 0) > objective_sequence
             for event in session.events
         )
         return usage_at_start, iterations
+
+    def _repetitive_loop(self, session: Session) -> LoopDetection | None:
+        objective_sequence, _ = self._objective_start(session)
+        actions: list[ActionFingerprint] = []
+        for event in session.events:
+            if event.kind != "model.response" or (event.sequence or 0) <= objective_sequence:
+                continue
+            action = payload_action_fingerprint(event.payload.get("tool_calls"))
+            if action is not None:
+                actions.append(action)
+        return find_repetitive_loop(
+            actions,
+            repetition_limit=self.loop_repetition_limit,
+        )
+
+    def _objective_start(self, session: Session) -> tuple[int, int]:
+        for event in reversed(session.events):
+            if event.kind == "objective":
+                return event.sequence or 0, event.payload.get("usage_at_start", 0)
+        return 0, 0
 
     def _fail(self, session: Session, message: str) -> None:
         session.status = SessionStatus.FAILED
@@ -229,6 +515,21 @@ def _next_pending_tool(session: Session) -> ToolCall | None:
         if message.role == "assistant" and message.tool_calls:
             return next((call for call in message.tool_calls if call.id not in answered), None)
     return None
+
+
+def _compaction_payload(result: CompactionResult) -> dict[str, object]:
+    return {
+        "summary": result.summary,
+        "replaced_messages": result.replaced_messages,
+        "before_tokens": result.before_tokens,
+        "after_tokens": result.after_tokens,
+        "usage": asdict(result.usage),
+    }
+
+
+def _shell_outcome(result: ShellResult) -> str:
+    status = f"exit {result.exit_code}" if result.exit_code is not None else result.status
+    return f"{status}, {result.duration_seconds:.2f}s"
 
 
 def _add_usage(current: TokenUsage, new: TokenUsage) -> TokenUsage:

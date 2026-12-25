@@ -73,6 +73,11 @@ In-chat commands:
 | `/sessions` | List saved sessions |
 | `/resume SESSION_ID` | Switch to and resume a saved session |
 | `/models select PROVIDER MODEL` | Set the active LLM provider and model |
+| `/skills` | List discovered skills |
+| `/skills load NAME` | Load a skill by name into the conversation |
+| `/load-skill` | Open an interactive selector and load the chosen skill |
+| `/compact` | Compact conversation context now |
+| `/clear` | Start a new session in the same workspace (the old session stays resumable) |
 | `/help` | Show in-chat help |
 | `/exit` | Save and exit |
 
@@ -85,12 +90,106 @@ uv run fonck resume SESSION_ID
 
 An interrupted objective continues from its persisted next action. Resuming a completed session preserves its history and accepts another objective. `fonck sessions` does not require an API key.
 
+### Prompt editing and queueing
+
+The interactive prompt supports line editing and history:
+
+- `Up` / `Down` browse previously submitted prompts (the prompt you were typing is restored when you return past the newest entry).
+- `Left` / `Right`, `Home` / `End`, `Backspace` / `Delete`, and `Ctrl+A` / `Ctrl+E` / `Ctrl+U` / `Ctrl+K` / `Ctrl+W` edit the current line.
+- While an objective is running, the `fonck>` prompt stays visible and editable. Type another prompt and press Enter to queue it; multiple prompts are executed in FIFO order after the current objective finishes (queued slash commands run the same way).
+- The hint below the prompt shows the number of queued prompts. Clear the queue with `Ctrl+G` or `Ctrl+Q`. `Ctrl+C` and `Ctrl+D` also clear the queue while an objective is running. At an idle empty prompt, `Ctrl+C` or `Ctrl+D` exits the chat.
+- macOS `Cmd+C` / `Cmd+D` are normally handled by Terminal.app itself, so use the Control shortcuts above; `Alt+C` / `Alt+D` are also recognized when your terminal sends Meta/Option.
+- If a command needs shell approval, the prompt changes to `Approve? [y/N]`; answer `y` or `n` and press Enter to continue. Any partially typed queued prompt is preserved.
+
+### Progress and status bar
+
+While an objective runs, chat prints progress lines such as:
+
+```text
+[iter 1/1000] requesting deepseek-api/deepseek-flash…
+[iter 1/1000] running shell: python -m pytest -q
+[iter 1/1000] shell finished (exit 0, 0.42s)
+[iter 2/1000] model response received (1840 tokens)
+```
+
+A one-line status summary is refreshed on every progress event and after each model response:
+
+```text
+session 6f1c… | deepseek-api/deepseek-flash | iter 42/1000 | ctx 12,340/64,000 (19%) | objective 1,890,000/10,000,000 (19%) | session total 2,450,000
+```
+
+Fields: session id, active provider/model, current iteration (`N/M`), estimated context tokens against `context_limit_tokens` (same basis as compaction), objective tokens against `token_budget`, and cumulative session tokens. On a TTY, the status line, editable prompt, and queue hint stay anchored at the bottom of the terminal while progress lines are written above them. Shell approval temporarily switches the prompt to `Approve? [y/N]` and restores the normal prompt afterwards. When stdout is not a TTY (pipes, redirects, tests), each update prints the rendered status line once.
+
+When an objective completes, the final assistant response is rendered in bold bright green on a TTY so it stands out from progress lines; non-TTY output remains plain text.
+
+### Exit session id
+
+On every exit path (`/exit`, EOF, Ctrl-C), chat prints the session id and a ready-to-copy resume command:
+
+```text
+Session: 6f1c9a7e-2b1a-4d8e-9a4e-3f2c1b0d9e11
+Resume with: fonck resume 6f1c9a7e-2b1a-4d8e-9a4e-3f2c1b0d9e11
+```
+
+## Skills
+
+FonckAgent loads Cline/Claude-compatible skills laid out as `<name>/SKILL.md`. Skill roots, in override order:
+
+- `~/.cline/skills` (existing skills such as `~/.cline/skills/spec-driven-development/` load directly)
+- `~/.fonck/skills`
+- Any extra directories listed in `skill_roots` in `~/.fonck/config.toml`
+- `~/.fonck/skills` under the configured data directory
+- `<workspace>/.fonck/skills` (same-name workspace skills override user skills)
+
+Each `SKILL.md` starts with a YAML front-matter block between `---` lines:
+
+```markdown
+---
+name: spec-driven-development
+description: Spec-driven development workflow for creating plans and executing tasks
+---
+
+# Instructions
+...
+```
+
+Only `name` and `description` are read; other front-matter keys such as `metadata`, `compatibility`, and `allowed-tools` are ignored. If `name` is missing it defaults to the directory name; if `description` is missing it defaults to the first non-empty body line.
+
+When skills are available, the system prompt lists them and the model can call the built-in `load_skill` tool (no shell approval required). The tool result contains the skill body and its absolute skill directory so relative references resolve. You can also list and load skills directly:
+
+| Command | Behavior |
+|---|---|
+| `/skills` | List discovered skills |
+| `/skills load NAME` | Append a skill's instructions to the conversation as a user message |
+| `/load-skill` | Open an interactive selector, choose a skill, and load it |
+| `/compact` | Summarize older messages now (manual context compaction) |
+
+In the terminal, `/load-skill` opens a selector: use Up/Down to highlight a skill and Enter to load it, type a number for quick selection, or press Ctrl+C to cancel. In non-interactive mode it falls back to a numbered prompt. `/skills load NAME`, `/load-skill`, and the `load_skill` tool record a `skill.loaded` event (name and path). Skills are instructions only; no skill code is executed.
+
+## Context compaction
+
+Long conversations are compacted automatically before the context approaches the configured limit. Configure it in `~/.fonck/config.toml`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `context_limit_tokens` | `64000` | Model context window budget; set to match your model (for example `128000` for DeepSeek 128K-context models) |
+| `auto_compaction` | `true` | Compact automatically when the threshold is reached |
+| `compaction_threshold_percent` | `80` | Compact at this percentage of `context_limit_tokens` |
+| `compaction_keep_recent_messages` | `4` | Number of most recent messages kept verbatim |
+
+Context size is estimated from the latest model response usage (`prompt_tokens + completion_tokens`) plus a `len(text) // 4` estimate for messages appended since, falling back to a content estimate when no usage exists.
+
+When the threshold is reached before the next model request, the orchestrator asks the current model (with no tools) to summarize older messages. The initial system prompt and recent messages are preserved, tool-call/tool-result pairs are never split, and the summary is stored as a user message prefixed `Conversation summary (auto-compacted):`. A `context.compacted` event records the summary, replaced message count, before/after estimates, and usage. Compaction usage counts toward session and objective tokens but does not consume a model iteration.
+
+Use `/compact` to run the same compaction on demand. It refuses while an objective has a pending approval or tool. If compaction fails, the objective fails with `Context compaction failed: …`. Compaction requires a model call, so it also consumes tokens, and the summary is lossy by nature.
+
 ## Trusted roots and shell safety
 
 Configure trusted roots in `~/.fonck/config.toml`:
 
 ```toml
 trusted_roots = ["~/Workspace", "/another/directory/you/trust"]
+skill_roots = ["~/my-skills"]
 ```
 
 If the file does not exist, the default is `~/Workspace`. Paths are expanded and resolved before policy checks.
@@ -128,10 +227,15 @@ Defaults:
 |---|---|
 | DeepSeek request timeout | 60 seconds |
 | Transient network/429/5xx retries | 2 |
-| Model/tool iterations per objective | 8 |
-| Token budget per objective | 100,000 |
+| Model/tool iterations per objective | 1,000 |
+| Token budget per objective | 10,000,000 |
+| Repeated action cycles before circuit breaker | 3 |
 
-Retries use exponential backoff and respect `Retry-After`. Each limit can be set in `~/.fonck/config.toml` with `request_timeout_seconds`, `max_retries`, `max_iterations`, and `token_budget`.
+Retries use exponential backoff and respect `Retry-After`. Each limit can be set in `~/.fonck/config.toml` with `request_timeout_seconds`, `max_retries`, `max_iterations`, `token_budget`, and `loop_repetition_limit`.
+
+The default budgets are intentionally generous for long coding and refactoring objectives. `max_iterations` is 10× the earlier value, while `token_budget` is scaled further because every model call resends conversation context, so a practical long-task average is around 10,000 tokens per iteration rather than 1,000. Most objectives finish far below these ceilings; the loop circuit breaker still stops repetitive behavior early, and either budget can be lowered in `~/.fonck/config.toml` if you want tighter cost or runtime control.
+
+`max_iterations` is a high emergency ceiling. To stop unproductive loops sooner, the orchestrator fingerprints each model response's tool-call action (tool names plus canonicalized arguments) within the current objective, including across pause/resume. When the same action or action cycle repeats `loop_repetition_limit` times (default `3`, meaning more than twice), the circuit breaker opens before the repeated action executes again: the objective fails with `Repetitive loop detected…`, records a `loop.detected` event followed by an `error` event, and leaves the session failed for inspection or a fresh objective. Repetition history is reconstructed from persisted events, so resuming a paused objective keeps the same guard state.
 
 DeepSeek [Context Caching](https://api-docs.deepseek.com/guides/kv_cache/) is automatic. FonckAgent preserves append-only conversation prefixes and reports `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens` as cache hits and misses after responses. It does not cache generated responses locally. Cache hits are best-effort and are not guaranteed.
 
@@ -166,6 +270,7 @@ The live tests use the configured model and temporary trusted workspaces. The de
 - **Authentication or rate-limit errors**: Check the key, account access, and provider status. Retry limits are configurable.
 - **Approval prompt appears unexpectedly**: Check the session workspace and resolved `trusted_roots` configuration.
 - **Command or request timeout**: Increase the corresponding timeout only when necessary.
+- **Repetitive loop detected**: The agent repeated the same tool action or action cycle more than twice; inspect the recorded `loop.detected` event, refine the objective or context, and raise `loop_repetition_limit` only if the repetition is intentional.
 - **Iteration or token budget exceeded**: Start a more focused objective or raise the relevant budget deliberately.
 - **Session not found**: Use `uv run fonck sessions` to list valid UUIDs.
 - **Database corruption or unsupported schema**: Preserve the file for diagnosis; FonckAgent does not overwrite it automatically.

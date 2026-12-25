@@ -8,6 +8,7 @@ from fonck_agent.models.fake import FakeModelAdapter
 from fonck_agent.orchestrator import AgentOrchestrator
 from fonck_agent.policy import TrustedRootPolicy
 from fonck_agent.sessions.repository import SQLiteSessionRepository
+from fonck_agent.skills import SkillRegistry
 from fonck_agent.tools.shell import ShellTool
 
 
@@ -92,3 +93,138 @@ def test_coding_workflow_and_resume(data_dir: Path, workspace: Path) -> None:
     assert "Documentation added conceptually" in resumed_output
     assert len([event for event in restored.events if event.kind == "shell.result"]) == 5
     assert len([message for message in restored.messages if message.role == "tool"]) == 5
+
+
+def test_chat_ux_workflow_with_skills_clear_and_compaction(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    skill_dir = workspace / ".fonck" / "skills" / "demo-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: Integration demo skill\n---\n"
+        "Follow the integration steps.\n",
+        encoding="utf-8",
+    )
+    skills = SkillRegistry([workspace / ".fonck" / "skills"])
+    responses = [
+        _call("call-1", _write(workspace / "note.txt", "hello")),
+        ModelResponse(
+            content="Note created",
+            usage=TokenUsage(prompt_tokens=12, completion_tokens=4, total_tokens=16),
+        ),
+        ModelResponse(
+            content="Big answer",
+            usage=TokenUsage(prompt_tokens=900, completion_tokens=200, total_tokens=1100),
+        ),
+        ModelResponse(
+            content="Summary of first big objective",
+            usage=TokenUsage(prompt_tokens=20, completion_tokens=5, total_tokens=25),
+        ),
+        ModelResponse(
+            content="Final after compaction",
+            usage=TokenUsage(prompt_tokens=30, completion_tokens=5, total_tokens=35),
+        ),
+    ]
+    adapter = FakeModelAdapter(responses)
+    orchestrator = AgentOrchestrator(
+        model=adapter,
+        repository=repository,
+        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        skills=skills,
+        context_limit_tokens=2000,
+        compaction_threshold_percent=50,
+        compaction_keep_recent_messages=2,
+    )
+    output: list[str] = []
+    chat = ChatInterface(
+        repository=repository,
+        orchestrator=orchestrator,
+        input_fn=scripted_input(
+            iter(
+                [
+                    "/skills load demo-skill",
+                    "Create note",
+                    "/clear",
+                    "First big objective",
+                    "Second objective after compaction",
+                    "/exit",
+                ]
+            )
+        ),
+        output=output.append,
+        presenter=None,
+        model_label="deepseek-api/deepseek-flash",
+        skills=skills,
+    )
+
+    chat.run(session)
+
+    assert (workspace / "note.txt").read_text() == "hello"
+    rendered = "\n".join(output)
+    assert f'Skill "demo-skill" loaded from {skill_dir.resolve()}' in rendered
+    assert "[iter 1/1000] requesting deepseek-api/deepseek-flash…" in rendered
+    assert "running shell:" in rendered
+    assert "shell finished (exit 0" in rendered
+    assert "[iter 1/1000] compacting context…" in rendered
+    assert "context compacted (1 messages summarized)" in rendered
+    assert any(
+        line.startswith(f"session {session.id} | deepseek-api/deepseek-flash |")
+        for line in output
+    )
+    assert chat.session is not None
+    new_id = chat.session.id
+    assert new_id != session.id
+    assert any(
+        line.startswith(f"session {new_id} | deepseek-api/deepseek-flash |")
+        for line in output
+    )
+    assert rendered.count(f"Resume with: fonck resume {new_id}") == 1
+    assert rendered.count(f"Session: {new_id}") == 2
+
+    old_session = SQLiteSessionRepository(data_dir / "sessions.db").get_session(session.id)
+    assert old_session.objectives == ["Create note"]
+    assert old_session.status.value == "completed"
+    assert old_session.messages[1].content.startswith('Skill "demo-skill" loaded.')
+    assert any(event.kind == "skill.loaded" for event in old_session.events)
+
+    new_session = repository.get_session(new_id)
+    assert new_session.objectives == ["First big objective", "Second objective after compaction"]
+    assert new_session.status.value == "completed"
+    compacted_events = [
+        event for event in new_session.events if event.kind == "context.compacted"
+    ]
+    assert len(compacted_events) == 1
+    assert compacted_events[0].payload["summary"] == "Summary of first big objective"
+    assert new_session.messages[1].content == (
+        "Conversation summary (auto-compacted):\nSummary of first big objective"
+    )
+
+    resume_output: list[str] = []
+    resumed = ChatInterface(
+        repository=repository,
+        orchestrator=AgentOrchestrator(
+            model=FakeModelAdapter(
+                [ModelResponse(content="Old session resumed", usage=TokenUsage(total_tokens=5))]
+            ),
+            repository=repository,
+            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            skills=skills,
+            context_limit_tokens=2000,
+            compaction_threshold_percent=50,
+            compaction_keep_recent_messages=2,
+        ),
+        input_fn=scripted_input(iter(["Follow up", "/exit"])),
+        output=resume_output.append,
+        model_label="deepseek-api/deepseek-flash",
+        skills=skills,
+    )
+
+    resumed.run(old_session)
+
+    assert "Old session resumed" in resume_output
+    resumed_old = repository.get_session(session.id)
+    assert resumed_old.objectives == ["Create note", "Follow up"]
+    assert resumed_old.status.value == "completed"

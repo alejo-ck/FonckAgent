@@ -50,8 +50,13 @@ def test_load_settings_reads_trusted_roots_and_defaults(
     assert settings.database_path == data_dir / "sessions.db"
     assert settings.request_timeout_seconds == 60
     assert settings.max_retries == 2
-    assert settings.max_iterations == 8
-    assert settings.token_budget == 100_000
+    assert settings.max_iterations == 1_000
+    assert settings.token_budget == 10_000_000
+    assert settings.loop_repetition_limit == 3
+    assert settings.context_limit_tokens == 64_000
+    assert settings.auto_compaction is True
+    assert settings.compaction_threshold_percent == 80
+    assert settings.compaction_keep_recent_messages == 4
 
 
 def test_api_key_is_required_for_deepseek(
@@ -110,6 +115,56 @@ def test_missing_deepseek_key_is_rejected(
         load_settings(workspace=workspace)
 
 
+def test_load_settings_reads_skill_roots(
+    config_file: Path,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    extra_skills = workspace / "extra-skills"
+    _write_llm_config(data_dir)
+    config_file.write_text(
+        f"trusted_roots = [{json.dumps(str(workspace))}]\n"
+        f"skill_roots = [{json.dumps(str(extra_skills))}]\n"
+    )
+
+    settings = load_settings(workspace=workspace, require_api_key=False)
+
+    assert settings.skill_roots == (extra_skills.resolve(),)
+
+
+def test_load_settings_skill_roots_default_to_empty(
+    config_file: Path,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    _write_llm_config(data_dir)
+    settings = load_settings(workspace=workspace, require_api_key=False)
+
+    assert settings.skill_roots == ()
+
+
+def test_load_settings_reads_compaction_overrides(
+    config_file: Path,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    _write_llm_config(data_dir)
+    config_file.write_text(
+        f"trusted_roots = [{json.dumps(str(workspace))}]\n"
+        "context_limit_tokens = 128000\n"
+        "auto_compaction = false\n"
+        "compaction_threshold_percent = 70\n"
+        "compaction_keep_recent_messages = 6\n"
+    )
+
+    settings = load_settings(workspace=workspace, require_api_key=False)
+
+    assert settings.context_limit_tokens == 128_000
+    assert settings.auto_compaction is False
+    assert settings.compaction_threshold_percent == 70
+    assert settings.compaction_keep_recent_messages == 6
+
+
 @pytest.mark.parametrize(
     ("name", "value"),
     [
@@ -117,7 +172,19 @@ def test_missing_deepseek_key_is_rejected(
         ("max_retries", "-1"),
         ("max_iterations", '"invalid"'),
         ("token_budget", "0"),
+        ("loop_repetition_limit", "0"),
+        ("loop_repetition_limit", "1"),
+        ("loop_repetition_limit", '"invalid"'),
         ("shell_output_limit_bytes", '"invalid"'),
+        ("skill_roots", '"not-a-list"'),
+        ("skill_roots", "[123]"),
+        ("context_limit_tokens", "0"),
+        ("context_limit_tokens", "-5"),
+        ("auto_compaction", '"yes"'),
+        ("compaction_threshold_percent", "0"),
+        ("compaction_threshold_percent", "101"),
+        ("compaction_threshold_percent", '"80"'),
+        ("compaction_keep_recent_messages", "0"),
     ],
 )
 def test_invalid_settings_are_rejected(
@@ -160,6 +227,7 @@ def test_file_config_overrides_limits(
                 "max_retries = 0",
                 "max_iterations = 3",
                 "token_budget = 2048",
+                "loop_repetition_limit = 4",
                 "shell_timeout_seconds = 10",
                 "shell_output_limit_bytes = 1024",
             ]
@@ -173,6 +241,7 @@ def test_file_config_overrides_limits(
     assert settings.max_retries == 0
     assert settings.max_iterations == 3
     assert settings.token_budget == 2048
+    assert settings.loop_repetition_limit == 4
     assert settings.shell_timeout_seconds == 10
     assert settings.shell_output_limit_bytes == 1024
 

@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from fonck_agent.compaction import COMPACTION_PROMPT, SUMMARY_PREFIX
 from fonck_agent.models.base import (
     ChatMessage,
     ModelProviderError,
@@ -11,11 +12,27 @@ from fonck_agent.models.base import (
     ToolCall,
 )
 from fonck_agent.models.fake import FakeModelAdapter
-from fonck_agent.orchestrator import AgentOrchestrator, OrchestrationError
+from fonck_agent.orchestrator import (
+    SYSTEM_PROMPT,
+    AgentOrchestrator,
+    OrchestrationError,
+    ProgressEvent,
+)
 from fonck_agent.policy import TrustedRootPolicy
 from fonck_agent.sessions.models import SessionStatus
 from fonck_agent.sessions.repository import SQLiteSessionRepository
+from fonck_agent.skills import SkillRegistry
 from fonck_agent.tools.shell import ShellTool
+
+
+def _skill_registry(root: Path, *, name: str = "demo") -> SkillRegistry:
+    directory = root / name
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: Demo skill\n---\nUse the demo workflow.\n",
+        encoding="utf-8",
+    )
+    return SkillRegistry([root])
 
 
 def _tool_response(call_id: str, command: str, tokens: int = 10) -> ModelResponse:
@@ -29,7 +46,7 @@ def _orchestrator(
     repository: SQLiteSessionRepository,
     trusted_root: Path,
     responses: list[ModelResponse],
-    **kwargs: int,
+    **kwargs: object,
 ) -> AgentOrchestrator:
     return AgentOrchestrator(
         model=FakeModelAdapter(responses),
@@ -141,15 +158,17 @@ def test_multiple_tool_calls_are_answered_sequentially(data_dir: Path, workspace
 
 
 @pytest.mark.parametrize(
-    ("limits", "message"),
+    ("limits", "message", "last_iteration", "last_tokens"),
     [
-        ({"max_iterations": 1}, "Maximum model iterations"),
-        ({"token_budget": 5}, "token budget"),
+        ({"max_iterations": 1}, "Maximum model iterations", 1, 10),
+        ({"token_budget": 5}, "token budget", 1, 10),
     ],
 )
 def test_execution_budgets_fail_cleanly(
     limits: dict[str, int],
     message: str,
+    last_iteration: int,
+    last_tokens: int,
     data_dir: Path,
     workspace: Path,
 ) -> None:
@@ -161,14 +180,270 @@ def test_execution_budgets_fail_cleanly(
         [_tool_response("call-1", "printf bounded"), ModelResponse(content="Too late")],
         **limits,
     )
+    events: list[ProgressEvent] = []
 
     with pytest.raises(OrchestrationError, match=message):
-        orchestrator.run(session, "Exceed a budget")
+        orchestrator.run(session, "Exceed a budget", progress_handler=events.append)
 
     restored = repository.get_session(session.id)
     assert restored.status is SessionStatus.FAILED
     assert restored.next_action == "failed"
     assert message.lower() in restored.events[-1].payload["message"].lower()
+    assert events[-1].phase == "tool.finish"
+    assert events[-1].iteration == last_iteration
+    assert events[-1].objective_tokens == last_tokens
+
+
+def test_repetitive_action_opens_circuit_breaker_before_executing_it_again(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [
+            _tool_response("call-1", "printf loop"),
+            _tool_response("call-2", "printf loop"),
+            _tool_response("call-3", "printf loop"),
+            ModelResponse(content="Too late"),
+        ],
+    )
+
+    with pytest.raises(OrchestrationError, match="Repetitive loop detected"):
+        orchestrator.run(session, "Loop on one action")
+
+    restored = repository.get_session(session.id)
+    assert restored.status is SessionStatus.FAILED
+    assert restored.next_action == "failed"
+    assert len([message for message in restored.messages if message.role == "tool"]) == 2
+    loop_events = [event for event in restored.events if event.kind == "loop.detected"]
+    assert len(loop_events) == 1
+    assert loop_events[0].payload["cycle_length"] == 1
+    assert loop_events[0].payload["repetitions"] == 3
+    assert restored.events[-1].kind == "error"
+    assert "Repetitive loop detected" in restored.events[-1].payload["message"]
+
+
+def test_repetitive_cycle_detection_catches_alternating_actions(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    commands = ["printf a", "printf b"] * 3
+    responses = [
+        _tool_response(f"call-{index}", command)
+        for index, command in enumerate(commands, start=1)
+    ]
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [*responses, ModelResponse(content="Too late")],
+    )
+
+    with pytest.raises(OrchestrationError, match="Repetitive loop detected"):
+        orchestrator.run(session, "Loop on two actions")
+
+    restored = repository.get_session(session.id)
+    loop_event = next(event for event in restored.events if event.kind == "loop.detected")
+    assert loop_event.payload["cycle_length"] == 2
+    assert loop_event.payload["repetitions"] == 3
+    assert len([message for message in restored.messages if message.role == "tool"]) == 5
+
+
+def test_action_repeated_twice_is_allowed(data_dir: Path, workspace: Path) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [
+            _tool_response("call-1", "printf twice"),
+            _tool_response("call-2", "printf twice"),
+            ModelResponse(content="Done"),
+        ],
+    )
+
+    result = orchestrator.run(session, "Repeat twice")
+
+    assert result.status is SessionStatus.COMPLETED
+    assert not [event for event in result.events if event.kind == "loop.detected"]
+
+
+def test_default_iteration_limit_allows_long_non_repetitive_objectives(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    responses = [
+        _tool_response(f"call-{index}", f"printf {index}")
+        for index in range(1, 11)
+    ]
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [*responses, ModelResponse(content="Done")],
+    )
+
+    result = orchestrator.run(session, "Run ten distinct actions")
+
+    assert result.status is SessionStatus.COMPLETED
+    assert orchestrator.max_iterations >= 100
+    assert len([message for message in result.messages if message.role == "tool"]) == 10
+
+
+def test_repetitive_loop_history_survives_approval_pause_and_resume(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    command = "printf resumed-loop"
+    pauser = _orchestrator(
+        repository,
+        data_dir,
+        [_tool_response("call-1", command)],
+    )
+    paused = pauser.run(session, "Pause before loop")
+    assert paused.next_action == "approval:call-1"
+    restored = repository.get_session(session.id)
+    resumed = _orchestrator(
+        repository,
+        data_dir,
+        [
+            _tool_response("call-2", command),
+            _tool_response("call-3", command),
+            ModelResponse(content="Too late"),
+        ],
+    )
+
+    with pytest.raises(OrchestrationError, match="Repetitive loop detected"):
+        resumed.run(restored, approval_handler=lambda request: True)
+
+    final = repository.get_session(session.id)
+    assert final.status is SessionStatus.FAILED
+    assert any(event.kind == "loop.detected" for event in final.events)
+    assert len([message for message in final.messages if message.role == "tool"]) == 2
+
+
+def test_progress_events_follow_phase_order_for_direct_answer(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    orchestrator = _orchestrator(
+        repository, workspace, [ModelResponse(content="Direct", usage=TokenUsage(total_tokens=4))]
+    )
+    events: list[ProgressEvent] = []
+
+    orchestrator.run(session, "Answer directly", progress_handler=events.append)
+
+    assert [event.phase for event in events] == ["model.request", "model.response"]
+    assert [event.iteration for event in events] == [1, 1]
+    assert events[-1].objective_tokens == 4
+    assert events[-1].max_iterations == orchestrator.max_iterations
+    assert events[-1].token_budget == orchestrator.token_budget
+
+
+def test_progress_events_follow_phase_order_for_tool_call(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [
+            _tool_response("call-1", "printf decorated"),
+            ModelResponse(content="Done", usage=TokenUsage(total_tokens=5)),
+        ],
+    )
+    events: list[ProgressEvent] = []
+
+    orchestrator.run(session, "Run a command", progress_handler=events.append)
+
+    assert [event.phase for event in events] == [
+        "model.request",
+        "model.response",
+        "tool.start",
+        "tool.finish",
+        "model.request",
+        "model.response",
+    ]
+    assert [event.iteration for event in events] == [1, 1, 1, 1, 2, 2]
+    assert "printf decorated" in events[2].message
+    assert "exit 0" in events[3].message
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "paused"])
+def test_objective_progress_matches_persisted_events(
+    outcome: str,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    if outcome == "completed":
+        responses = [
+            _tool_response("call-1", "printf done", tokens=12),
+            ModelResponse(
+                content="Done",
+                usage=TokenUsage(prompt_tokens=8, completion_tokens=2, total_tokens=10),
+            ),
+        ]
+        limits: dict[str, int] = {}
+    elif outcome == "failed":
+        responses = [_tool_response("call-1", "printf done", tokens=12)]
+        limits = {"token_budget": 1}
+    else:
+        responses = [_tool_response("call-1", "printf done", tokens=12)]
+        limits = {}
+    orchestrator = _orchestrator(
+        repository,
+        data_dir if outcome == "paused" else workspace,
+        responses,
+        **limits,
+    )
+
+    if outcome == "paused":
+        result = orchestrator.run(session, "Pause before output")
+        restored = repository.get_session(result.id)
+        assert restored.next_action == "approval:call-1"
+        progress = _orchestrator(repository, data_dir, []).objective_progress(restored)
+    elif outcome == "failed":
+        with pytest.raises(OrchestrationError):
+            orchestrator.run(session, "Fail on budget")
+        restored = repository.get_session(session.id)
+        progress = orchestrator.objective_progress(restored)
+    else:
+        result = orchestrator.run(session, "Complete")
+        restored = repository.get_session(result.id)
+        progress = orchestrator.objective_progress(restored)
+
+    response_events = [
+        event for event in restored.events if event.kind == "model.response"
+    ]
+    expected_context = sum(
+        event.payload["usage"]["prompt_tokens"] + event.payload["usage"]["completion_tokens"]
+        for event in response_events[-1:]
+    )
+    assert progress.iterations == len(response_events)
+    assert progress.objective_tokens == restored.usage.total_tokens
+    assert progress.context_limit_tokens == orchestrator.context_limit_tokens
+    if outcome == "completed":
+        assert expected_context == 10
+        assert progress.context_tokens == expected_context
+    else:
+        assert expected_context == 12
+        if outcome == "paused":
+            assert progress.context_tokens == expected_context
+        else:
+            assert progress.context_tokens > expected_context
 
 
 def test_provider_error_marks_session_failed(data_dir: Path, workspace: Path) -> None:
@@ -189,6 +464,428 @@ def test_provider_error_marks_session_failed(data_dir: Path, workspace: Path) ->
 
     assert session.status is SessionStatus.FAILED
     assert session.events[-1].kind == "error"
+
+
+def test_load_skill_tool_returns_body_directory_and_records_event(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    registry = _skill_registry(workspace / "skills")
+    skill_dir = (workspace / "skills" / "demo").resolve()
+    adapter = FakeModelAdapter(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(id="skill-1", name="load_skill", arguments={"name": "demo"}),
+                )
+            ),
+            ModelResponse(content="Following demo"),
+        ]
+    )
+    orchestrator = AgentOrchestrator(
+        model=adapter,
+        repository=repository,
+        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        skills=registry,
+    )
+
+    result = orchestrator.run(session, "Use the demo skill")
+
+    assert result.status is SessionStatus.COMPLETED
+    tool_message = next(message for message in result.messages if message.role == "tool")
+    payload = json.loads(tool_message.content)
+    assert payload["name"] == "demo"
+    assert payload["directory"] == str(skill_dir)
+    assert "Use the demo workflow." in payload["body"]
+    skill_events = [event for event in result.events if event.kind == "skill.loaded"]
+    assert len(skill_events) == 1
+    assert skill_events[0].payload == {
+        "name": "demo",
+        "path": str(skill_dir / "SKILL.md"),
+        "tool_call_id": "skill-1",
+    }
+    first_messages, first_tools = adapter.requests[0]
+    system_prompt = first_messages[0].content or ""
+    assert "Available skills:" in system_prompt
+    assert "- demo - Demo skill" in system_prompt
+    assert "load_skill" in system_prompt
+    assert [tool.name for tool in first_tools] == ["shell", "load_skill"]
+
+
+def test_load_skill_unknown_returns_error_content_and_continues(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(id="skill-1", name="load_skill", arguments={"name": "missing"}),
+                )
+            ),
+            ModelResponse(content="Recovered"),
+        ],
+        skills=_skill_registry(workspace / "skills"),
+    )
+
+    result = orchestrator.run(session, "Try a missing skill")
+
+    tool_message = next(message for message in result.messages if message.role == "tool")
+    assert "Skill not found: missing" in json.loads(tool_message.content)["error"]
+    assert not [event for event in result.events if event.kind == "skill.loaded"]
+    assert result.status is SessionStatus.COMPLETED
+    assert result.messages[-1].content == "Recovered"
+
+
+@pytest.mark.parametrize(
+    ("with_skills", "has_skill", "expect_listing"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, True),
+    ],
+)
+def test_system_prompt_lists_skills_only_when_available(
+    with_skills: bool,
+    has_skill: bool,
+    expect_listing: bool,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    skills = None
+    if with_skills:
+        roots = workspace / "skills"
+        if has_skill:
+            skills = _skill_registry(roots)
+        else:
+            roots.mkdir(parents=True, exist_ok=True)
+            skills = SkillRegistry([roots])
+    adapter = FakeModelAdapter([ModelResponse(content="Done")])
+    orchestrator = AgentOrchestrator(
+        model=adapter,
+        repository=repository,
+        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        skills=skills,
+    )
+
+    orchestrator.run(session, "Check prompt")
+
+    messages, tools = adapter.requests[0]
+    prompt = messages[0].content or ""
+    if expect_listing:
+        assert "Available skills:" in prompt
+        assert "- demo - Demo skill" in prompt
+    else:
+        assert prompt == SYSTEM_PROMPT
+        assert "Available skills:" not in prompt
+    assert [tool.name for tool in tools] == (
+        ["shell", "load_skill"] if with_skills else ["shell"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "with_skills"),
+    [("mystery", False), ("mystery", True), ("load_skill", False)],
+)
+def test_unknown_tool_name_fails_objective(
+    tool_name: str,
+    with_skills: bool,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    skills = _skill_registry(workspace / "skills") if with_skills else None
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(id="call-1", name=tool_name, arguments={"name": "demo"}),
+                )
+            )
+        ],
+        skills=skills,
+    )
+
+    with pytest.raises(OrchestrationError, match=f"Unsupported tool: {tool_name}"):
+        orchestrator.run(session, "Call an unknown tool")
+
+    restored = repository.get_session(session.id)
+    assert restored.status is SessionStatus.FAILED
+    assert restored.events[-1].kind == "error"
+
+
+def test_auto_compaction_runs_before_next_model_request_and_resumes(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    adapter = FakeModelAdapter(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="call-1",
+                        name="shell",
+                        arguments={"command": "printf compacted"},
+                    ),
+                ),
+                usage=TokenUsage(prompt_tokens=80, completion_tokens=20, total_tokens=100),
+            ),
+            ModelResponse(
+                content="Summary of work",
+                usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            ),
+            ModelResponse(
+                content="Done after compaction",
+                usage=TokenUsage(prompt_tokens=30, completion_tokens=5, total_tokens=35),
+            ),
+        ]
+    )
+    orchestrator = AgentOrchestrator(
+        model=adapter,
+        repository=repository,
+        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        context_limit_tokens=100,
+        compaction_threshold_percent=50,
+        compaction_keep_recent_messages=2,
+    )
+    events: list[ProgressEvent] = []
+
+    result = orchestrator.run(session, "Stay within context", progress_handler=events.append)
+
+    assert result.status is SessionStatus.COMPLETED
+    assert [event.phase for event in events] == [
+        "model.request",
+        "model.response",
+        "tool.start",
+        "tool.finish",
+        "compaction.start",
+        "compaction.finish",
+        "model.request",
+        "model.response",
+    ]
+    compacted_events = [event for event in result.events if event.kind == "context.compacted"]
+    assert len(compacted_events) == 1
+    payload = compacted_events[0].payload
+    assert payload["summary"] == "Summary of work"
+    assert payload["replaced_messages"] == 1
+    assert payload["usage"]["total_tokens"] == 15
+    assert result.usage.total_tokens == 150
+    progress = orchestrator.objective_progress(result)
+    assert progress.iterations == 2
+    assert progress.objective_tokens == 150
+    assert len(adapter.requests) == 3
+    compaction_messages, compaction_tools = adapter.requests[1]
+    assert compaction_tools == ()
+    assert compaction_messages[0].content == COMPACTION_PROMPT
+    assert list(compaction_messages[1:]) == [
+        ChatMessage(role="user", content="Stay within context")
+    ]
+    assert result.messages[1].content == f"{SUMMARY_PREFIX}\nSummary of work"
+    assert result.messages[2].role == "assistant"
+    assert result.messages[3].role == "tool"
+    assert [tool.name for tool in adapter.requests[2][1]] == ["shell"]
+
+    restored = repository.get_session(result.id)
+    resumed = AgentOrchestrator(
+        model=FakeModelAdapter([ModelResponse(content="Resumed")]),
+        repository=repository,
+        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        context_limit_tokens=100,
+        compaction_threshold_percent=50,
+        compaction_keep_recent_messages=2,
+    ).run(restored, "Next objective")
+
+    assert resumed.status is SessionStatus.COMPLETED
+    assert resumed.messages[-1].content == "Resumed"
+    assert len([event for event in resumed.events if event.kind == "context.compacted"]) == 1
+
+
+def test_compaction_failure_fails_objective_and_persists_error(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    class FailingAdapter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(self, messages: object, tools: object = ()) -> ModelResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            id="call-1",
+                            name="shell",
+                            arguments={"command": "printf compaction"},
+                        ),
+                    ),
+                    usage=TokenUsage(prompt_tokens=80, completion_tokens=20, total_tokens=100),
+                )
+            raise ModelProviderError("Compaction provider down")
+
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    orchestrator = AgentOrchestrator(
+        model=FailingAdapter(),
+        repository=repository,
+        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        context_limit_tokens=100,
+        compaction_threshold_percent=50,
+        compaction_keep_recent_messages=2,
+    )
+
+    with pytest.raises(
+        OrchestrationError,
+        match="Context compaction failed: Compaction provider down",
+    ):
+        orchestrator.run(session, "Fail compaction")
+
+    restored = repository.get_session(session.id)
+    assert restored.status is SessionStatus.FAILED
+    assert restored.next_action == "failed"
+    assert restored.events[-1].kind == "error"
+    assert (
+        restored.events[-1].payload["message"]
+        == "Context compaction failed: Compaction provider down"
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {
+            "context_limit_tokens": 100,
+            "compaction_threshold_percent": 50,
+            "auto_compaction": False,
+        },
+    ],
+)
+def test_compaction_is_skipped_below_threshold_or_when_disabled(
+    kwargs: dict[str, object],
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        id="call-1",
+                        name="shell",
+                        arguments={"command": "printf skipped"},
+                    ),
+                ),
+                usage=TokenUsage(prompt_tokens=80, completion_tokens=20, total_tokens=100),
+            ),
+            ModelResponse(content="Done"),
+        ],
+        **kwargs,
+    )
+    events: list[ProgressEvent] = []
+
+    result = orchestrator.run(session, "Skip compaction", progress_handler=events.append)
+
+    assert result.status is SessionStatus.COMPLETED
+    assert not [event for event in result.events if event.kind == "context.compacted"]
+    assert [event.phase for event in events] == [
+        "model.request",
+        "model.response",
+        "tool.start",
+        "tool.finish",
+        "model.request",
+        "model.response",
+    ]
+
+
+def test_compaction_skipped_and_refused_while_approval_pending(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    pauser = _orchestrator(
+        repository,
+        data_dir,
+        [_tool_response("call-1", "printf paused", tokens=100)],
+        context_limit_tokens=100,
+        compaction_threshold_percent=50,
+    )
+
+    paused = pauser.run(session, "Pause for approval")
+
+    assert paused.next_action == "approval:call-1"
+    assert not [event for event in paused.events if event.kind == "context.compacted"]
+    restored = repository.get_session(session.id)
+    resumed = _orchestrator(
+        repository,
+        data_dir,
+        [ModelResponse(content="Approved")],
+        context_limit_tokens=100,
+        compaction_threshold_percent=50,
+    )
+    resumed.run(restored)
+    assert restored.next_action == "approval:call-1"
+    assert not [event for event in restored.events if event.kind == "context.compacted"]
+    with pytest.raises(OrchestrationError, match="Cannot compact"):
+        resumed.compact_session(restored)
+
+
+def test_compact_session_compacts_on_demand_and_records_event(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    _orchestrator(
+        repository,
+        workspace,
+        [ModelResponse(content="First answer", usage=TokenUsage(total_tokens=10))],
+    ).run(session, "First objective")
+    restored = repository.get_session(session.id)
+    compactor = _orchestrator(
+        repository,
+        workspace,
+        [
+            ModelResponse(
+                content="Manual summary",
+                usage=TokenUsage(prompt_tokens=4, completion_tokens=2, total_tokens=6),
+            )
+        ],
+        compaction_keep_recent_messages=1,
+    )
+
+    result = compactor.compact_session(restored)
+
+    assert result.compacted is True
+    assert result.replaced_messages == 1
+    assert restored.usage.total_tokens == 16
+    compacted_events = [event for event in restored.events if event.kind == "context.compacted"]
+    assert len(compacted_events) == 1
+    assert compacted_events[0].payload["summary"] == "Manual summary"
+    assert restored.messages[1].content == f"{SUMMARY_PREFIX}\nManual summary"
+    reloaded = repository.get_session(session.id)
+    assert any(
+        (message.content or "").startswith(SUMMARY_PREFIX)
+        for message in reloaded.messages
+    )
 
 
 def test_orchestrator_has_no_concrete_provider_dependency() -> None:
