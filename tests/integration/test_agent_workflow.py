@@ -3,9 +3,10 @@ import sys
 from pathlib import Path
 
 from fonck_agent.chat import ChatInterface, scripted_input
+from fonck_agent.compaction import SUMMARY_PREFIX
 from fonck_agent.models.base import ModelResponse, TokenUsage, ToolCall
 from fonck_agent.models.fake import FakeModelAdapter
-from fonck_agent.orchestrator import AgentOrchestrator
+from fonck_agent.orchestrator import SYSTEM_PROMPT, AgentOrchestrator
 from fonck_agent.policy import TrustedRootPolicy
 from fonck_agent.sessions.repository import SQLiteSessionRepository
 from fonck_agent.skills import SkillRegistry
@@ -163,6 +164,15 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
     chat.run(session)
 
     assert (workspace / "note.txt").read_text() == "hello"
+    old_session_prompt = adapter.requests[0][0][0].content or ""
+    assert old_session_prompt.startswith(SYSTEM_PROMPT)
+    assert f"Active skill: demo-skill\nSkill directory: {skill_dir.resolve()}\n" in (
+        old_session_prompt
+    )
+    assert "Follow the integration steps." in old_session_prompt
+    assert "Active skill: demo-skill (binding until another skill is loaded or /clear)" in (
+        output
+    )
     rendered = "\n".join(output)
     assert f'Skill "demo-skill" loaded from {skill_dir.resolve()}' in rendered
     assert "[iter 1/1000] requesting deepseek-api/deepseek-flash…" in rendered
@@ -192,6 +202,10 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
 
     new_session = repository.get_session(new_id)
     assert new_session.objectives == ["First big objective", "Second objective after compaction"]
+    new_session_prompt = new_session.messages[0].content or ""
+    assert "Active skill:" not in new_session_prompt
+    assert "Follow the integration steps." not in new_session_prompt
+    assert not [event for event in new_session.events if event.kind == "skill.loaded"]
     assert new_session.status.value == "completed"
     compacted_events = [
         event for event in new_session.events if event.kind == "context.compacted"
@@ -228,3 +242,75 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
     resumed_old = repository.get_session(session.id)
     assert resumed_old.objectives == ["Create note", "Follow up"]
     assert resumed_old.status.value == "completed"
+
+
+def test_active_skill_loaded_by_tool_survives_compaction(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    skill_dir = workspace / ".fonck" / "skills" / "demo-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: Integration demo skill\n---\n"
+        "Follow the integration steps.\n",
+        encoding="utf-8",
+    )
+    skills = SkillRegistry([workspace / ".fonck" / "skills"])
+    adapter = FakeModelAdapter(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(id="skill-1", name="load_skill", arguments={"name": "demo-skill"}),
+                ),
+                usage=TokenUsage(prompt_tokens=900, completion_tokens=200, total_tokens=1100),
+            ),
+            ModelResponse(
+                content="Summary of the skill work",
+                usage=TokenUsage(prompt_tokens=20, completion_tokens=5, total_tokens=25),
+            ),
+            ModelResponse(
+                content="Followed the skill after compaction",
+                usage=TokenUsage(prompt_tokens=30, completion_tokens=5, total_tokens=35),
+            ),
+        ]
+    )
+    orchestrator = AgentOrchestrator(
+        model=adapter,
+        repository=repository,
+        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        skills=skills,
+        context_limit_tokens=2000,
+        compaction_threshold_percent=50,
+        compaction_keep_recent_messages=2,
+    )
+    output: list[str] = []
+    chat = ChatInterface(
+        repository=repository,
+        orchestrator=orchestrator,
+        input_fn=scripted_input(iter(["Apply the relevant skill", "/exit"])),
+        output=output.append,
+        model_label="deepseek-api/deepseek-flash",
+        skills=skills,
+    )
+
+    chat.run(session)
+
+    assert "Followed the skill after compaction" in output
+    before_load, before_load_tools = adapter.requests[0]
+    assert before_load[0].content is not None
+    assert before_load[0].content.startswith(SYSTEM_PROMPT)
+    assert "Active skill:" not in before_load[0].content
+    assert [tool.name for tool in before_load_tools] == ["shell", "load_skill"]
+    after_compaction, after_compaction_tools = adapter.requests[2]
+    prompt = after_compaction[0].content or ""
+    assert f"Active skill: demo-skill\nSkill directory: {skill_dir.resolve()}\n" in prompt
+    assert "Follow the integration steps." in prompt
+    assert after_compaction[1].content == f"{SUMMARY_PREFIX}\nSummary of the skill work"
+    assert [tool.name for tool in after_compaction_tools] == ["shell", "load_skill"]
+    persisted = repository.get_session(session.id)
+    assert persisted.status.value == "completed"
+    assert len([event for event in persisted.events if event.kind == "context.compacted"]) == 1
+    assert len([event for event in persisted.events if event.kind == "skill.loaded"]) == 1
+    assert len(adapter.requests) == 3

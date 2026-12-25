@@ -75,7 +75,7 @@ In-chat commands:
 | `/models select PROVIDER MODEL` | Set the active LLM provider and model |
 | `/skills` | List discovered skills |
 | `/skills load NAME` | Load a skill by name into the conversation |
-| `/load-skill` | Open an interactive selector and load the chosen skill |
+| `/load-skill` | Open an interactive selector and load the chosen skill, whose instructions then become binding |
 | `/compact` | Compact conversation context now |
 | `/clear` | Start a new session in the same workspace (the old session stays resumable) |
 | `/help` | Show in-chat help |
@@ -96,6 +96,7 @@ The interactive prompt supports line editing and history:
 
 - `Up` / `Down` browse previously submitted prompts (the prompt you were typing is restored when you return past the newest entry).
 - `Left` / `Right`, `Home` / `End`, `Backspace` / `Delete`, and `Ctrl+A` / `Ctrl+E` / `Ctrl+U` / `Ctrl+K` / `Ctrl+W` edit the current line.
+- Pasting a multi-line block inserts it into the prompt as one message: the block keeps its line breaks, renders across indented rows, and Enter submits the whole block as a single prompt stored as one history entry. `Ctrl+J` and `Option`/`Alt+Enter` insert a manual newline. Terminals that support bracketed paste (most modern emulators) report the paste as one unit; where the mode is unavailable — inside GNU screen 4.0.x, for example, which does not forward it — `fonck` falls back to treating the line breaks of a fast input burst as inserted newlines, so nothing in the burst submits — including a clipboard that ends with a line break; press Enter afterwards to send the block.
 - While an objective is running, the `fonck>` prompt stays visible and editable. Type another prompt and press Enter to queue it; multiple prompts are executed in FIFO order after the current objective finishes (queued slash commands run the same way).
 - The hint below the prompt shows the number of queued prompts. Clear the queue with `Ctrl+G` or `Ctrl+Q`. `Ctrl+C` and `Ctrl+D` also clear the queue while an objective is running. At an idle empty prompt, `Ctrl+C` or `Ctrl+D` exits the chat.
 - macOS `Cmd+C` / `Cmd+D` are normally handled by Terminal.app itself, so use the Control shortcuts above; `Alt+C` / `Alt+D` are also recognized when your terminal sends Meta/Option.
@@ -115,7 +116,7 @@ While an objective runs, chat prints progress lines such as:
 A one-line status summary is refreshed on every progress event and after each model response:
 
 ```text
-session 6f1c… | deepseek-api/deepseek-flash | iter 42/1000 | ctx 12,340/64,000 (19%) | objective 1,890,000/10,000,000 (19%) | session total 2,450,000
+session 6f1c… | deepseek-api/deepseek-flash | iter 42/1000 | ctx 12,340/200,000 (6%) | objective 1,890,000/10,000,000 (19%) | session total 2,450,000
 ```
 
 Fields: session id, active provider/model, current iteration (`N/M`), estimated context tokens against `context_limit_tokens` (same basis as compaction), objective tokens against `token_budget`, and cumulative session tokens. On a TTY, the status line, editable prompt, and queue hint stay anchored at the bottom of the terminal while progress lines are written above them. Shell approval temporarily switches the prompt to `Approve? [y/N]` and restores the normal prompt afterwards. When stdout is not a TTY (pipes, redirects, tests), each update prints the rendered status line once.
@@ -133,13 +134,14 @@ Resume with: fonck resume 6f1c9a7e-2b1a-4d8e-9a4e-3f2c1b0d9e11
 
 ## Skills
 
-FonckAgent loads Cline/Claude-compatible skills laid out as `<name>/SKILL.md`. Skill roots, in override order:
+FonckAgent loads Cline/Claude-compatible skills laid out as `<name>/SKILL.md` from **one folder only**:
 
-- `~/.cline/skills` (existing skills such as `~/.cline/skills/spec-driven-development/` load directly)
-- `~/.fonck/skills`
-- Any extra directories listed in `skill_roots` in `~/.fonck/config.toml`
-- `~/.fonck/skills` under the configured data directory
-- `<workspace>/.fonck/skills` (same-name workspace skills override user skills)
+- `~/.fonck/skills` (or `<data_dir>/skills` when the data directory is configured elsewhere)
+
+Install a skill by copying its directory in there, for example
+`cp -R ~/.cline/skills/spec-driven-development ~/.fonck/skills/`. Nothing else is scanned: Cline's own
+`~/.cline/skills`, a workspace-local `.fonck/skills`, and any `skill_roots` entry are ignored, so the
+skills available to `fonck` are exactly the ones you installed yourself.
 
 Each `SKILL.md` starts with a YAML front-matter block between `---` lines:
 
@@ -159,10 +161,18 @@ When skills are available, the system prompt lists them and the model can call t
 
 | Command | Behavior |
 |---|---|
-| `/skills` | List discovered skills |
-| `/skills load NAME` | Append a skill's instructions to the conversation as a user message |
-| `/load-skill` | Open an interactive selector, choose a skill, and load it |
+| `/skills` | List discovered skills, marking the active one with `(active)` |
+| `/skills load NAME` | Append a skill's instructions to the conversation as a user message and make it the active skill |
+| `/load-skill` | Open an interactive selector, choose a skill, and load it (its instructions become binding) |
 | `/compact` | Summarize older messages now (manual context compaction) |
+
+### Active skill
+
+A loaded skill becomes the session's active skill. Its instructions are injected into the system prompt as an `Active skill: <name>` block (name, absolute skill directory, a binding notice, and the skill body), so they are in force for every following objective without you restating them. The block is present from the next objective onward, remains after context compaction, and survives `fonck resume` because the active skill is derived from the session's last `skill.loaded` event.
+
+- Loading another skill replaces the active one (last load wins).
+- `/clear` starts a new session with no active skill; the previous session keeps its own active skill when resumed.
+- The `load_skill` tool result also states that the skill is now binding, and `/skills load NAME` plus `/load-skill` print an `Active skill: <name> (binding until another skill is loaded or /clear)` confirmation.
 
 In the terminal, `/load-skill` opens a selector: use Up/Down to highlight a skill and Enter to load it, type a number for quick selection, or press Ctrl+C to cancel. In non-interactive mode it falls back to a numbered prompt. `/skills load NAME`, `/load-skill`, and the `load_skill` tool record a `skill.loaded` event (name and path). Skills are instructions only; no skill code is executed.
 
@@ -172,10 +182,12 @@ Long conversations are compacted automatically before the context approaches the
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `context_limit_tokens` | `64000` | Model context window budget; set to match your model (for example `128000` for DeepSeek 128K-context models) |
+| `context_limit_tokens` | `200000` | Model context window budget; set it to what your model actually serves (for example `128000` for DeepSeek 128K-context models) |
 | `auto_compaction` | `true` | Compact automatically when the threshold is reached |
 | `compaction_threshold_percent` | `80` | Compact at this percentage of `context_limit_tokens` |
 | `compaction_keep_recent_messages` | `4` | Number of most recent messages kept verbatim |
+
+`context_limit_tokens` is the single window the status line reports as `ctx used/limit`, so its percentage is the distance to compaction. Set it to your model's real window: a value above what the provider serves fails the request before compaction fires, and a value far below wastes usable context.
 
 Context size is estimated from the latest model response usage (`prompt_tokens + completion_tokens`) plus a `len(text) // 4` estimate for messages appended since, falling back to a content estimate when no usage exists.
 
@@ -189,7 +201,6 @@ Configure trusted roots in `~/.fonck/config.toml`:
 
 ```toml
 trusted_roots = ["~/Workspace", "/another/directory/you/trust"]
-skill_roots = ["~/my-skills"]
 ```
 
 If the file does not exist, the default is `~/Workspace`. Paths are expanded and resolved before policy checks.

@@ -5,7 +5,6 @@ import typer
 
 from fonck_agent.chat import ChatInterface, format_sessions
 from fonck_agent.config import (
-    DEFAULT_SKILL_ROOTS,
     ConfigurationError,
     LLMConfig,
     LLMProviderConfig,
@@ -48,13 +47,8 @@ class Runtime:
 
 
 def build_skill_registry(settings: Settings) -> SkillRegistry:
-    roots = [
-        *(Path(root).expanduser() for root in DEFAULT_SKILL_ROOTS),
-        *settings.skill_roots,
-        settings.data_dir / "skills",
-        settings.workspace / ".fonck" / "skills",
-    ]
-    return SkillRegistry(roots)
+    """Skills come from one place only: <data_dir>/skills (default ~/.fonck/skills)."""
+    return SkillRegistry([settings.data_dir / "skills"])
 
 
 def build_runtime(settings: Settings, model: ModelAdapter | None = None) -> Runtime:

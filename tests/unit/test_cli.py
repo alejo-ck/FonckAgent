@@ -42,6 +42,27 @@ def _error_output(result: object) -> str:
     return output + stderr
 
 
+def test_build_skill_registry_reads_only_the_data_dir_skills_folder(
+    tmp_path: Path,
+    data_dir: Path,
+    config_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".fonck" / "skills").mkdir(parents=True)
+    _write_llm_config(data_dir)
+    config_file.write_text(
+        f'trusted_roots = [{json.dumps(str(workspace))}]\nskill_roots = ["{tmp_path}"]\n',
+        encoding="utf-8",
+    )
+    settings = cli.load_settings(workspace=workspace, require_api_key=False)
+
+    registry = cli.build_skill_registry(settings)
+
+    assert registry.roots == ((data_dir / "skills").resolve(),)
+
+
 def test_help_displays_cli_name() -> None:
     result = runner.invoke(cli.app, ["--help"])
 

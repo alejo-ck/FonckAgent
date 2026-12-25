@@ -4,6 +4,11 @@ from typing import Any
 from fonck_agent.models.base import ToolDefinition
 from fonck_agent.skills import Skill, SkillError, SkillRegistry
 
+BINDING_INSTRUCTIONS = (
+    "This skill is now the active skill of this session. Its instructions are binding: "
+    "follow them for every objective, starting with the current one."
+)
+
 SKILL_TOOL_DEFINITION = ToolDefinition(
     name="load_skill",
     description="Load the full instructions for an available skill by name.",
@@ -37,6 +42,7 @@ class SkillTool:
             "name": skill.name,
             "directory": str(skill.directory),
             "body": skill.body,
+            "instructions": BINDING_INSTRUCTIONS,
         }
         return json.dumps(payload, ensure_ascii=False), skill
 
