@@ -4,19 +4,102 @@ FonckAgent is a general-purpose agentic CLI harness. M1 provides an interactive 
 
 ## Requirements
 
-- macOS or Linux
+- macOS (the CLI installer is macOS-only; Windows support is tracked as milestone M6, and Linux is unverified)
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
 - A DeepSeek API key for live chat
 
 ## Install
 
+Two ways to run FonckAgent:
+
+- **As an installed CLI (macOS)** — `./scripts/install.sh` puts `fonck` on your `PATH` so it works from any directory and keeps itself up to date. See [Install as a CLI (macOS)](#install-as-a-cli-macos).
+- **From a checkout (development)** — `uv run fonck` runs the working tree without installing anything. See [Run from a checkout](#run-from-a-checkout).
+
+### Install as a CLI (macOS)
+
+Prerequisites: macOS and [`uv`](https://docs.astral.sh/uv/) on `PATH`. The installer refuses to run on other platforms (Windows support is tracked as milestone M6; Linux is unverified).
+
+From a clone of the repository:
+
+```bash
+./scripts/install.sh
+```
+
+That runs `uv tool install --force` against the repository's `main` branch on GitHub (the stable version), so the installed `fonck` is a normal, non-editable install. The script then:
+
+- prints the exact `export PATH=...` line if the `uv` tool bin directory is not on your `PATH` yet (or tells you to run `uv tool update-shell`),
+- verifies the installed binary from an unrelated temporary directory by running `fonck --version`, `fonck --help`, and `fonck models show`. Only a failing `--version` aborts the install; the other two are reported as warnings when, for example, no model provider is configured yet,
+- never reads or writes your `~/.fonck` data.
+
+Open a new terminal after the first install, then confirm it works from any directory:
+
+```bash
+fonck --version
+fonck --help
+fonck models show
+```
+
+Options:
+
+| Option | Effect |
+|---|---|
+| `--from <path-or-url>` | Install from a local checkout or any git URL instead of GitHub `main`. `--from .` installs the checkout that contains the script. |
+| `--no-verify` | Skip the post-install verification commands |
+| `--help` | Show the installer's usage |
+
+The default source is `git+ssh://git@github.com/alejo-ck/FonckAgent` because the repository is private today: the SSH URL requires a GitHub SSH key. Once the repository is public, `./scripts/install.sh --from git+https://github.com/alejo-ck/FonckAgent` works without SSH keys.
+
+#### Upgrades and auto-update
+
+An installed `fonck` refreshes itself from the source it was installed from **on every start**: it runs `uv tool upgrade fonck-agent` before the CLI does anything else. If nothing changed, it stays silent; if a new version is installed, it prints `fonck: updated to <version> (applies on next start)`. Failures, timeouts, and a missing `uv` never block startup — they print one line and continue with the version already installed.
+
+- Installed from GitHub `main` (the default) → each start picks up the latest `main`.
+- Installed with `--from .` → each start re-installs from that checkout, so a working tree's code is used while developing.
+- `uv run fonck` from a checkout **never** auto-updates: it skips the update entirely, so development runs cost nothing.
+- Upgrading on demand is either re-running `scripts/install.sh` or just starting `fonck`.
+
+Auto-update settings in `~/.fonck/config.toml`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `auto_update` | `true` | Refresh the installed CLI on every start. Set to `false` to disable updates permanently |
+| `self_update_timeout_seconds` | `30` | How long `uv tool upgrade` may run before the check is abandoned and `fonck` starts anyway |
+
+Opting out of automatic updates:
+
+- Permanently: `auto_update = false` in `~/.fonck/config.toml`.
+- Per command: `FONCK_NO_AUTO_UPDATE=1 fonck` (any non-empty value disables the check for that run).
+
+#### Uninstall
+
+```bash
+./scripts/uninstall.sh
+```
+
+This runs `uv tool uninstall fonck-agent` and leaves `~/.fonck` (configuration, API keys, sessions, skills) untouched, printing the command to remove it by hand. Running it when `fonck` is already uninstalled is a message, not an error.
+
+To also delete your data:
+
+```bash
+./scripts/uninstall.sh --purge-data          # asks for confirmation on a terminal
+./scripts/uninstall.sh --purge-data --yes    # no question, for scripts
+```
+
+`--purge-data` prints the resolved data directory and its top-level entries before asking one `[y/N]` question (default no). When stdin is not a terminal and `--yes` is not given, the data directory is never deleted.
+
+### Run from a checkout
+
 ```bash
 uv sync --group dev
 uv run fonck --help
 ```
 
-The configuration is bootstrapped via the `fonck models` CLI commands. Running them creates the necessary configuration files under `~/.fonck/`:
+`uv run fonck` stays the development workflow: it runs the working tree, is not installed as a tool, and never auto-updates.
+
+### Configure a model provider
+
+The commands below work the same for the installed CLI and for `uv run fonck` (use `uv run fonck models ...` if you have not installed the CLI). The configuration is bootstrapped via the `fonck models` CLI commands. Running them creates the necessary configuration files under `~/.fonck/`:
 
 ```bash
 fonck models add deepseek-api https://api.deepseek.com deepseek-flash   # create provider configuration
@@ -115,10 +198,10 @@ While an objective runs, chat prints progress lines such as:
 A one-line status summary is refreshed on every progress event and after each model response:
 
 ```text
-session 6f1c… | deepseek-api/deepseek-flash | iter 42/1000 | ctx 12,340/200,000 (6%) | objective 1,890,000/10,000,000 (19%) | session total 2,450,000
+session 6f1c… | fonck 0.1.0 | deepseek-api/deepseek-flash | iter 42/1000 | ctx 12,340/200,000 (6%) | objective 1,890,000/10,000,000 (19%) | session total 2,450,000
 ```
 
-Fields: session id, active provider/model, current iteration (`N/M`), estimated context tokens against `context_limit_tokens` (same basis as compaction), objective tokens against `token_budget`, and cumulative session tokens. On a TTY, the status line, editable prompt, and queue hint stay anchored at the bottom of the terminal while progress lines are written above them. Shell approval temporarily switches the prompt to `Approve? [y/N]` and restores the normal prompt afterwards. When stdout is not a TTY (pipes, redirects, tests), each update prints the rendered status line once.
+Fields: session id, running version (`fonck <version>`), active provider/model, current iteration (`N/M`), estimated context tokens against `context_limit_tokens` (same basis as compaction), objective tokens against `token_budget`, and cumulative session tokens. On a TTY, the status line, editable prompt, and queue hint stay anchored at the bottom of the terminal while progress lines are written above them. Shell approval temporarily switches the prompt to `Approve? [y/N]` and restores the normal prompt afterwards. The version shown is the one the running process was started with: after an auto-update installs a newer version, the status bar keeps reporting the old one until you start `fonck` again, which is why the update message says it applies on the next start. When stdout is not a TTY (pipes, redirects, tests), each update prints the rendered status line once.
 
 When an objective completes, the final assistant response is rendered in bold bright green on a TTY so it stands out from progress lines; non-TTY output remains plain text.
 
@@ -291,8 +374,13 @@ The live tests use the configured model and temporary trusted workspaces. The de
 - **Repetitive loop detected**: The agent repeated the same tool action or action cycle more than twice; inspect the recorded `loop.detected` event, refine the objective or context, and raise `loop_repetition_limit` only if the repetition is intentional.
 - **Iteration or token budget exceeded**: Start a more focused objective or raise the relevant budget deliberately.
 - **Session not found**: Use `uv run fonck sessions` to list valid UUIDs.
+- **`fonck: update failed (...)` or `fonck: update skipped (uv not found on PATH)`**: The self-update check could not reach the install source. `fonck` starts anyway with the version already installed. Check that `uv` is on `PATH` and that you can `git ls-remote` the source, or set `auto_update = false` in `~/.fonck/config.toml`.
+- **`fonck: update timed out after 30s; continuing`**: The source was unreachable or slow. Raise `self_update_timeout_seconds` in `~/.fonck/config.toml` if the check is normally slow on your connection.
+- **`fonck: command not found` right after installing**: The `uv` tool bin directory is not on your `PATH` yet. The installer printed the exact `export PATH=...` line; add it to your shell profile or run `uv tool update-shell`, then open a new terminal.
 - **Database corruption or unsupported schema**: Preserve the file for diagnosis; FonckAgent does not overwrite it automatically.
 
 ## M1 limitations
 
 M1 supports one configured provider and the shell tool. Multi-provider support, Playwright browser automation, Knowledge Memory, autonomous scheduling, stock trading, evaluation workflows, domain extension kits, Windows support, and stronger OS-level sandboxing are deferred to later work.
+
+Platform support today: macOS is the supported platform and the only one the CLI installer accepts. Linux is unverified (a checkout run with `uv run fonck` may work, but nothing is tested or guaranteed there). Windows is not available yet — it is tracked as milestone M6. Running from a checkout with `uv run fonck` remains the supported development workflow on macOS.

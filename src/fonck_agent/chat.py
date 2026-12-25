@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator
 
 import typer
 
+from fonck_agent import __version__
 from fonck_agent.models.base import ChatMessage
 from fonck_agent.orchestrator import (
     ACTIVE_SKILL_HEADER,
@@ -518,6 +519,7 @@ class ChatInterface:
                 context_tokens=progress.context_tokens,
                 context_limit_tokens=progress.context_limit_tokens,
                 session_tokens=self.session.usage.total_tokens,
+                version=__version__,
                 phase=phase,
             )
         )

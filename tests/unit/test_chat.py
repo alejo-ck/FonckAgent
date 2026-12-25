@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+import fonck_agent
 from fonck_agent.chat import SKILL_EXECUTION_PROMPT, ChatInterface, scripted_input
 from fonck_agent.models.base import (
     ChatMessage,
@@ -336,7 +337,9 @@ def test_objective_renders_progress_lines_and_status_updates(
     assert any("running shell: printf decorated" in line for line in output)
     assert any("shell finished (exit 0" in line for line in output)
     status_lines = [
-        line for line in output if line.startswith(f"session {session.id} | deepseek-api/deepseek-flash |")
+        line
+        for line in output
+        if line.startswith(f"session {session.id} | fonck {fonck_agent.__version__} |")
     ]
     assert len(status_lines) >= 4
     assert any("ctx " in line and "objective " in line for line in status_lines)

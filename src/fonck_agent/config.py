@@ -17,6 +17,8 @@ DEFAULT_CONTEXT_LIMIT_TOKENS = 200_000
 DEFAULT_AUTO_COMPACTION = True
 DEFAULT_COMPACTION_THRESHOLD_PERCENT = 80
 DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES = 4
+DEFAULT_AUTO_UPDATE = True
+DEFAULT_SELF_UPDATE_TIMEOUT_SECONDS = 30.0
 
 
 class ConfigurationError(ValueError):
@@ -83,6 +85,8 @@ class Settings:
     auto_compaction: bool
     compaction_threshold_percent: int
     compaction_keep_recent_messages: int
+    auto_update: bool
+    self_update_timeout_seconds: float
 
     @property
     def database_path(self) -> Path:
@@ -103,6 +107,8 @@ class FileConfig:
     auto_compaction: bool
     compaction_threshold_percent: int
     compaction_keep_recent_messages: int
+    auto_update: bool
+    self_update_timeout_seconds: float
 
 
 def default_data_dir() -> Path:
@@ -157,6 +163,8 @@ def load_settings(
         auto_compaction=file_config.auto_compaction,
         compaction_threshold_percent=file_config.compaction_threshold_percent,
         compaction_keep_recent_messages=file_config.compaction_keep_recent_messages,
+        auto_update=file_config.auto_update,
+        self_update_timeout_seconds=file_config.self_update_timeout_seconds,
     )
 
 
@@ -334,6 +342,14 @@ def _load_file_config(config_file: Path) -> FileConfig:
                 DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES,
             ),
             "compaction_keep_recent_messages",
+        ),
+        auto_update=_boolean(
+            data.get("auto_update", DEFAULT_AUTO_UPDATE),
+            "auto_update",
+        ),
+        self_update_timeout_seconds=_positive_float(
+            data.get("self_update_timeout_seconds", DEFAULT_SELF_UPDATE_TIMEOUT_SECONDS),
+            "self_update_timeout_seconds",
         ),
     )
 

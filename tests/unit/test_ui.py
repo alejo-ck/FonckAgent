@@ -1,4 +1,5 @@
 import io
+from dataclasses import replace
 
 import pytest
 
@@ -44,18 +45,37 @@ def _snapshot() -> StatusSnapshot:
         context_tokens=12_340,
         context_limit_tokens=64_000,
         session_tokens=45_600,
+        version="0.1.0",
     )
 
 
 def test_render_status_includes_session_model_tokens_and_percentages() -> None:
     rendered = render_status(_snapshot())
 
-    assert rendered.startswith("session session-123 | deepseek-api/deepseek-flash | ")
+    assert rendered.startswith(
+        "session session-123 | fonck 0.1.0 | deepseek-api/deepseek-flash | "
+    )
     assert "iter 2/8" in rendered
     assert "ctx 12,340/64,000 (19%)" in rendered
     assert "objective 18,900/100,000 (19%)" in rendered
     assert "session total 45,600" in rendered
     assert "\n" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("version", "expected_prefix"),
+    [
+        ("0.1.0", "session session-123 | fonck 0.1.0 | deepseek-api/deepseek-flash | "),
+        ("", "session session-123 | deepseek-api/deepseek-flash | "),
+    ],
+)
+def test_render_status_shows_version_only_when_known(version: str, expected_prefix: str) -> None:
+    snapshot = replace(_snapshot(), version=version)
+
+    rendered = render_status(snapshot)
+
+    assert rendered.startswith(expected_prefix)
+    assert ("fonck " in rendered) is bool(version)
 
 
 @pytest.mark.parametrize(

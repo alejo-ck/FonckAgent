@@ -28,6 +28,7 @@ class StatusSnapshot:
     context_tokens: int
     context_limit_tokens: int
     session_tokens: int
+    version: str = ""
     phase: str = ""
 
 
@@ -38,12 +39,16 @@ def usage_percent(used: int, limit: int) -> int:
     return max(0, min(100, rounded))
 
 
+def _version_field(version: str) -> str:
+    return f" | fonck {version}" if version else ""
+
+
 def render_status(snapshot: StatusSnapshot) -> str:
     context_percent = usage_percent(snapshot.context_tokens, snapshot.context_limit_tokens)
     objective_percent = usage_percent(snapshot.objective_tokens, snapshot.token_budget)
     model_label = snapshot.model_label or "model"
     return (
-        f"session {snapshot.session_id} | {model_label} | "
+        f"session {snapshot.session_id}{_version_field(snapshot.version)} | {model_label} | "
         f"iter {snapshot.iteration}/{snapshot.max_iterations} | "
         f"ctx {snapshot.context_tokens:,}/{snapshot.context_limit_tokens:,} "
         f"({context_percent}%) | "

@@ -26,3 +26,9 @@ def config_file(data_dir: Path, workspace: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"trusted_roots = [{json.dumps(str(workspace))}]\n")
     return path
+
+
+@pytest.fixture(autouse=True)
+def no_auto_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every test off the network: never run `uv tool upgrade`."""
+    monkeypatch.setenv("FONCK_NO_AUTO_UPDATE", "1")

@@ -349,6 +349,7 @@ def test_arrow_redraw_at_bottom_keeps_cursor_on_prompt_without_duplicate_status(
         context_tokens=20,
         context_limit_tokens=200,
         session_tokens=30,
+        version="0.1.0",
     )
     console._busy = True
     console._editor.set_text("hello")
@@ -361,6 +362,8 @@ def test_arrow_redraw_at_bottom_keeps_cursor_on_prompt_without_duplicate_status(
 
     lines = screen.lines()
     assert sum(line.startswith("session s1") for line in lines) == 1
+    status_line = next(line for line in lines if line.startswith("session s1"))
+    assert "fonck 0.1.0" in status_line
     assert any("Working" in line for line in lines)
     prompt_row = next(
         index for index, line in enumerate(lines) if line.startswith("fonck> hello")
@@ -524,6 +527,7 @@ def _status_snapshot() -> StatusSnapshot:
         context_tokens=20,
         context_limit_tokens=200,
         session_tokens=30,
+        version="0.1.0",
     )
 
 
