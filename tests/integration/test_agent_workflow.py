@@ -1,9 +1,11 @@
+import re
 import shlex
 import sys
 from pathlib import Path
 
 import fonck_agent
 from fonck_agent.chat import SKILL_EXECUTION_PROMPT, ChatInterface, scripted_input
+from fonck_agent.commands import command_names
 from fonck_agent.compaction import SUMMARY_PREFIX
 from fonck_agent.models.base import ModelResponse, TokenUsage, ToolCall
 from fonck_agent.models.fake import FakeModelAdapter
@@ -11,7 +13,10 @@ from fonck_agent.orchestrator import SYSTEM_PROMPT, AgentOrchestrator
 from fonck_agent.policy import TrustedRootPolicy
 from fonck_agent.sessions.repository import SQLiteSessionRepository
 from fonck_agent.skills import SkillRegistry
+from fonck_agent.terminal import ConsoleAction, KeyDecoder, TerminalConsole
 from fonck_agent.tools.shell import ShellTool
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 def _python(command: str) -> str:
@@ -336,3 +341,67 @@ def test_active_skill_loaded_by_tool_survives_compaction(
     assert len([event for event in persisted.events if event.kind == "context.compacted"]) == 1
     assert len([event for event in persisted.events if event.kind == "skill.loaded"]) == 1
     assert len(adapter.requests) == 3
+
+
+class _NoopInput:
+    def fileno(self) -> int:
+        return 0
+
+
+class _CaptureOutput:
+    def __init__(self) -> None:
+        self.data = ""
+
+    def write(self, text: str) -> None:
+        self.data += text
+
+    def flush(self) -> None:
+        pass
+
+
+class _ScriptedTerminal(TerminalConsole):
+    """A TerminalConsole driven by scripted keystrokes instead of a real tty."""
+
+    def __init__(self, keys: bytes, output: _CaptureOutput) -> None:
+        super().__init__(_NoopInput(), output)
+        self._keys = list(KeyDecoder().decode(keys))
+
+    def start(self) -> None:
+        self._started = True
+
+    def poll(self, timeout: float) -> list[ConsoleAction]:
+        self._drain_events()
+        if not self._keys:
+            return [ConsoleAction("exit")]
+        action = self._handle_key(self._keys.pop(0))
+        self._render_if_needed()
+        return [action] if action is not None else []
+
+
+def test_command_completion_runs_the_selected_command(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    output = _CaptureOutput()
+    # "/he" narrows the drop-down to /help, Enter completes and runs it
+    console = _ScriptedTerminal(b"/he\r", output)
+    chat = ChatInterface(
+        repository=repository,
+        orchestrator=AgentOrchestrator(
+            model=FakeModelAdapter([]),
+            repository=repository,
+            shell=ShellTool(TrustedRootPolicy((workspace,))),
+        ),
+        interactive_console=console,
+    )
+
+    chat.run(session)
+
+    text = _ANSI.sub("", output.data)
+    assert "> /help" in text
+    assert "Show this help" in text
+    for name in command_names():
+        assert name in text
+    assert session.events == []
