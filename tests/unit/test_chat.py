@@ -5,6 +5,7 @@ import pytest
 
 import fonck_agent
 from fonck_agent.chat import SKILL_EXECUTION_PROMPT, ChatInterface, scripted_input
+from fonck_agent.commands import COMMANDS
 from fonck_agent.models.base import (
     ChatMessage,
     ModelProviderError,
@@ -1089,7 +1090,11 @@ class _QueueConsole:
         self.outputs: list[str] = []
         self.statuses: list[object] = []
         self.approvals: list[object] = []
+        self.commands: tuple[object, ...] = ()
         self.closed = False
+
+    def set_commands(self, commands: object) -> None:
+        self.commands = tuple(commands)
 
     def start(self) -> None:
         pass
@@ -1322,7 +1327,11 @@ class _ScriptedConsole:
         self.messages: list[str] = []
         self.outputs: list[str] = []
         self.selections: list[tuple[str, list[tuple[str, str]]]] = []
+        self.commands: tuple[object, ...] = ()
         self.closed = False
+
+    def set_commands(self, commands: object) -> None:
+        self.commands = tuple(commands)
 
     def start(self) -> None:
         pass
@@ -1668,3 +1677,25 @@ def test_a_failing_model_step_does_not_stay_on_screen(
 
     assert "requesting model…" in steps
     assert steps[-1] == ""
+
+
+def test_interactive_console_receives_the_shared_command_catalogue(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    console = _ScriptedConsole([ConsoleAction("exit")])
+    chat = ChatInterface(
+        repository=repository,
+        orchestrator=AgentOrchestrator(
+            model=FakeModelAdapter([]),
+            repository=repository,
+            shell=ShellTool(TrustedRootPolicy((workspace,))),
+        ),
+        interactive_console=console,
+    )
+
+    chat.run(session)
+
+    assert console.commands == COMMANDS

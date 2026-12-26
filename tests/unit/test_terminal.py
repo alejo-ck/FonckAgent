@@ -4,6 +4,8 @@ import tty
 
 import pytest
 
+from fonck_agent.commands import COMMANDS
+from fonck_agent.completion import CommandCompletion
 from fonck_agent.models.base import TokenUsage
 from fonck_agent.terminal import (
     _PROMPT_ANSI,
@@ -1571,3 +1573,284 @@ def test_polling_does_not_repaint_while_the_agent_is_idle(monkeypatch) -> None:
 
     assert SPINNER_FRAMES[0] not in output.data
     assert output.data == ""
+
+
+@pytest.mark.parametrize(
+    ("buffer", "expected"),
+    [
+        ("", ()),
+        ("/", ("/sessions", "/resume", "/models", "/skills", "/load-skill", "/compact", "/clear", "/help", "/exit")),
+        ("/mo", ("/models",)),
+        ("/MODELS", ("/models",)),
+        ("/l", ("/load-skill",)),
+        ("/zz", ()),
+        ("/help", ()),
+        ("/resume abc", ()),
+        ("hello", ()),
+        ("/compact\n/help", ()),
+    ],
+)
+def test_completion_matches_prefixes_and_closes_on_exact_or_argumented_input(
+    buffer: str,
+    expected: tuple[str, ...],
+) -> None:
+    completion = CommandCompletion(COMMANDS)
+    completion.refresh(buffer)
+    assert tuple(option.name for option in completion.options) == expected
+    assert completion.active is bool(expected)
+
+
+@pytest.mark.parametrize(
+    ("buffer", "steps", "expected_index"),
+    [
+        ("/", [1], 1),
+        ("/", [-1], 8),
+        ("/", [1, 1, -1], 1),
+        ("/mo", [1], 0),
+        ("/zz", [1], 0),
+    ],
+)
+def test_completion_selection_wraps_and_reports_the_current_command(
+    buffer: str,
+    steps: list[int],
+    expected_index: int,
+) -> None:
+    completion = CommandCompletion(COMMANDS)
+    completion.refresh(buffer)
+    for step in steps:
+        completion.move(step)
+    assert completion.index == expected_index
+    current = completion.current()
+    if completion.active:
+        assert current is completion.options[expected_index]
+        assert completion.accept() == current.completion
+    else:
+        assert current is None
+        assert completion.accept() == ""
+
+
+@pytest.mark.parametrize(
+    ("buffer", "expected"),
+    [
+        ("/resum", "/resume "),
+        ("/mod", "/models "),
+        ("/load", "/load-skill "),
+        ("/hel", "/help"),
+        ("/exi", "/exit"),
+    ],
+)
+def test_accept_adds_a_trailing_space_only_for_commands_taking_arguments(
+    buffer: str,
+    expected: str,
+) -> None:
+    completion = CommandCompletion(COMMANDS)
+    completion.refresh(buffer)
+    assert completion.accept() == expected
+
+
+def test_narrowing_the_matches_resets_the_selection() -> None:
+    completion = CommandCompletion(COMMANDS)
+    completion.refresh("/")
+    completion.move(4)
+    assert completion.index == 4
+    completion.refresh("/c")
+    assert [option.name for option in completion.options] == ["/compact", "/clear"]
+    assert completion.index == 0
+
+
+def _command_console(monkeypatch: pytest.MonkeyPatch) -> TerminalConsole:
+    console = TerminalConsole(_NoopInput(), _CaptureOutput())
+    console._started = True
+    console.set_commands(COMMANDS)
+    return console
+
+
+def _type_keys(console: TerminalConsole, data: bytes) -> list[ConsoleAction]:
+    actions: list[ConsoleAction] = []
+    for key in KeyDecoder().decode(data):
+        action = console._handle_key(key)
+        if action is not None:
+            actions.append(action)
+    return actions
+
+
+def test_typing_slash_opens_the_list_and_more_letters_narrow_it(monkeypatch) -> None:
+    console = _command_console(monkeypatch)
+
+    _type_keys(console, b"/")
+    assert [option.name for option in console._completion.options] == [
+        option.name for option in COMMANDS
+    ]
+    assert console._hint_text() == "↑/↓ select · Tab complete · Enter accept and run"
+
+    _type_keys(console, b"mo")
+    assert [option.name for option in console._completion.options] == ["/models"]
+
+    _type_keys(console, b"zz")
+    assert console._completion.active is False
+
+
+def test_arrows_move_the_highlight_without_touching_history(monkeypatch) -> None:
+    console = _command_console(monkeypatch)
+    console._editor.set_text("previous prompt")
+    console._editor.accept()
+    _type_keys(console, b"/")
+
+    _type_keys(console, b"\x1b[B")
+    assert console._completion.current().name == "/resume"
+    _type_keys(console, b"\x1b[A")
+    assert console._completion.current().name == "/sessions"
+    assert console._editor.buffer == "/"
+
+
+def test_tab_completes_into_the_prompt_without_submitting(monkeypatch) -> None:
+    console = _command_console(monkeypatch)
+
+    _type_keys(console, b"/mo")
+    actions = _type_keys(console, b"\t")
+
+    assert actions == []
+    assert console._editor.buffer == "/models "
+    assert console._completion.active is False
+
+
+def test_enter_while_the_list_is_open_completes_and_submits(monkeypatch) -> None:
+    console = _command_console(monkeypatch)
+
+    _type_keys(console, b"/he")
+    actions = _type_keys(console, b"\r")
+
+    assert actions == [ConsoleAction("submit", "/help")]
+    assert console._editor.buffer == ""
+    assert console._completion.active is False
+
+
+def test_arrow_keys_move_the_drop_down_but_history_still_works_when_it_closes(
+    monkeypatch,
+) -> None:
+    console = _command_console(monkeypatch)
+    console._editor.set_text("/help")
+    console._editor.accept()
+    _type_keys(console, b"/")
+
+    _type_keys(console, b"\x1b[B\x1b[B")
+    assert console._completion.current().name == "/models"
+
+    _type_keys(console, b"\x7f")  # backspace: "" closes the drop-down
+    assert console._completion.active is False
+    _type_keys(console, b"\x1b[A")
+    assert console._editor.buffer == "/help"
+
+
+def test_exact_match_closes_the_list_so_enter_submits_the_typed_text(
+    monkeypatch,
+) -> None:
+    console = _command_console(monkeypatch)
+
+    _type_keys(console, b"/help")
+    assert console._completion.active is False
+    actions = _type_keys(console, b"\r")
+
+    assert actions == [ConsoleAction("submit", "/help")]
+
+
+def test_ctrl_i_still_selects_boxes_when_no_completion_is_open(monkeypatch) -> None:
+    console = _command_console(monkeypatch)
+    first = OutputBox(title="first", lines=("a",))
+    second = OutputBox(title="second", lines=("b",))
+    console._outputs = [first, second]
+    console._target = second
+
+    _type_keys(console, b"\x09")
+
+    assert console._target is first
+
+
+def _completion_screen(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    rows: int = 16,
+    columns: int = 80,
+) -> tuple[TerminalConsole, _CaptureOutput, _Screen]:
+    monkeypatch.setattr(
+        "fonck_agent.terminal.shutil.get_terminal_size",
+        lambda *_: os.terminal_size((columns, rows)),
+    )
+    output = _CaptureOutput()
+    console = TerminalConsole(_NoopInput(), output)
+    console._started = True
+    console._status = _status_snapshot()
+    console.set_commands(COMMANDS)
+    return console, output, _Screen(rows=rows, columns=columns)
+
+
+def _render(console: TerminalConsole, output: _CaptureOutput, screen: _Screen) -> list[str]:
+    output.data = ""
+    console._needs_redraw = True
+    console._render_if_needed()
+    screen.feed(output.data)
+    return screen.lines()
+
+
+def test_drop_down_lists_matching_commands_under_the_prompt(monkeypatch) -> None:
+    console, output, screen = _completion_screen(monkeypatch)
+
+    _type_keys(console, b"/mo")
+    lines = _render(console, output, screen)
+
+    rows = _rendered_text(lines)
+    prompt_row = _row_of(lines, "fonck> /mo")
+    option_row = _row_of(lines, "/models")
+    assert option_row > prompt_row
+    assert any(row.startswith("> /models") for row in rows)
+    assert "/sessions" not in " ".join(rows)
+    assert not any("more" in row for row in rows)
+
+
+def test_drop_down_keeps_the_cursor_on_the_prompt_row(monkeypatch) -> None:
+    console, output, screen = _completion_screen(monkeypatch)
+
+    _type_keys(console, b"/mo")
+    lines = _render(console, output, screen)
+
+    assert "fonck> /mo" in lines[screen.row]
+    assert screen.column == len("fonck> /mo")
+
+
+def test_drop_down_scrolls_when_more_matches_than_visible_rows(monkeypatch) -> None:
+    console, output, screen = _completion_screen(monkeypatch, rows=8)
+
+    _type_keys(console, b"/")
+    lines = _render(console, output, screen)
+    assert any("more" in line for line in lines)
+
+    for _ in range(6):
+        _type_keys(console, b"\x1b[B")
+    lines = _render(console, output, screen)
+
+    assert any("above" in line for line in lines)
+    assert any(line.strip().startswith(">") for line in lines)
+
+
+def test_drop_down_rows_are_clipped_to_the_terminal_width(monkeypatch) -> None:
+    console, output, screen = _completion_screen(monkeypatch, columns=32)
+
+    _type_keys(console, b"/load-skill")
+    _type_keys(console, b"\x7f\x7f\x7f\x7f\x7f")
+    lines = _render(console, output, screen)
+
+    assert all(len(line) <= 31 for line in lines)
+    option_row = _row_of(lines, "/load-skill")
+    assert lines[option_row].endswith("…")
+
+
+def test_clearing_the_prompt_erases_the_drop_down_rows(monkeypatch) -> None:
+    console, output, screen = _completion_screen(monkeypatch)
+
+    _type_keys(console, b"/mo")
+    _render(console, output, screen)
+    _type_keys(console, b"\x03")
+    lines = _render(console, output, screen)
+
+    assert "/models" not in "\n".join(lines)
+    assert any("fonck>" in line for line in lines)

@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 import typer
 
 from fonck_agent import __version__
+from fonck_agent.commands import COMMANDS, help_command_lines
 from fonck_agent.models.base import ChatMessage
 from fonck_agent.orchestrator import (
     ACTIVE_SKILL_HEADER,
@@ -43,26 +44,20 @@ SKILL_EXECUTION_PROMPT = (
     "the skill. Do not restate the skill's instructions back to the developer."
 )
 
-HELP_TEXT = """Commands:
-  /sessions             List saved sessions
-  /resume SESSION_ID    Resume a saved session
-  /models select PROVIDER MODEL  Select the active LLM provider and model
-  /skills               List available skills
-  /load-skill           Select a skill and start applying it (its instructions become binding)
-  /compact              Compact conversation context now
-  /clear                Start a new session (old session stays resumable)
-  /help                 Show this help
-  /exit                 Save and exit
-Any other input starts a new objective in the current session.
+HELP_FOOTER = """Any other input starts a new objective in the current session.
 
 Input keys:
   Up / Down             Browse previous prompts
   Left / Right          Move the cursor
+  Tab                   Complete the highlighted command
+  Enter                 Complete and run the highlighted command
   Ctrl+I / Ctrl+P       Move the shell block selector up / down
   Ctrl+O                Expand or collapse the selected shell output block
   Ctrl+G or Ctrl+Q      Clear queued prompts while an objective is running
   Ctrl+C / Ctrl+D       Clear the queue while working; exit when idle on an empty prompt
 While an objective runs, keep typing and press Enter to queue prompts."""
+
+HELP_TEXT = "\n".join(["Commands:", *help_command_lines(), HELP_FOOTER])
 
 
 class ChatInterface:
@@ -373,34 +368,39 @@ class ChatInterface:
         self._queue.clear()
         self._worker = None
         self._worker_errors = []
+        console.set_commands(COMMANDS)
         console.start()
         try:
-            needs_resume = self._activate(session)
-            if needs_resume:
+            if self._activate(session):
                 self._start_interactive_worker(None)
             while not self._interactive_exit:
-                for action in console.poll(0.05):
-                    self._handle_console_action(action)
-                    if self._interactive_exit:
-                        break
-                if self._interactive_exit:
-                    break
-                if self._worker is not None and not self._worker.is_alive():
-                    self._finish_interactive_worker()
-                if self._worker is None and self._queue and not self._interactive_exit:
-                    next_text = self._queue.popleft()
-                    console.set_queued(len(self._queue))
-                    self._handle_interactive_input(next_text)
+                self._pump_console(console)
         finally:
-            if self._worker is not None and self._worker.is_alive():
-                console.close()
-                self._worker.join()
-                self._worker = None
-            self._queue.clear()
-            console.set_queued(0)
-            self._console = None
-            self._shutdown()
+            self._close_interactive(console)
             self.presenter = previous_presenter
+
+    def _pump_console(self, console: InteractiveConsole) -> None:
+        """Handle the keys the console collected and start the next queued prompt."""
+        for action in console.poll(0.05):
+            self._handle_console_action(action)
+            if self._interactive_exit:
+                return
+        if self._worker is not None and not self._worker.is_alive():
+            self._finish_interactive_worker()
+        if self._worker is None and self._queue and not self._interactive_exit:
+            next_text = self._queue.popleft()
+            console.set_queued(len(self._queue))
+            self._handle_interactive_input(next_text)
+
+    def _close_interactive(self, console: InteractiveConsole) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            console.close()
+            self._worker.join()
+            self._worker = None
+        self._queue.clear()
+        console.set_queued(0)
+        self._console = None
+        self._shutdown()
 
     def _handle_console_action(self, action: ConsoleAction) -> None:
         if action.kind == "exit":

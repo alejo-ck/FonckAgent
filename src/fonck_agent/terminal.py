@@ -12,6 +12,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol, TextIO
 
+from fonck_agent.commands import Command
+from fonck_agent.completion import CommandCompletion
 from fonck_agent.tools.shell import ShellRequest
 from fonck_agent.ui import (
     ANSI_RESET,
@@ -158,6 +160,7 @@ _PASTE_END = "\x1b[201~"
 _PASTE_MODE_ON = "\x1b[?2004h"
 _PASTE_MODE_OFF = "\x1b[?2004l"
 _MAX_OUTPUT_BOXES = 3
+_COMPLETION_ROWS = 8
 _MAX_OUTPUT_BOX_ROWS = 12
 _PROMPT_ANSI = "\x1b[1;95m"
 _APPROVAL_PROMPT_ANSI = "\x1b[1;91m"
@@ -334,7 +337,29 @@ class Selector:
         return None
 
 
+def _selector_answer(selector: Selector, key: Key) -> tuple[bool, int | None]:
+    """Apply ``key`` to ``selector``: whether it answered, and the answer it gave."""
+    if key.kind == "up":
+        selector.move(-1)
+    elif key.kind == "down":
+        selector.move(1)
+    elif key.kind == "enter":
+        return True, selector.index
+    elif key.kind == "ctrl_c":
+        return True, None
+    elif key.kind == "char" and key.text.isdigit():
+        number = int(key.text)
+        if number == 0:
+            return True, None
+        chosen = selector.choose(number)
+        if chosen is not None:
+            return True, chosen
+    return False, None
+
+
 class InteractiveConsole(Protocol):
+    def set_commands(self, commands: Sequence[Command]) -> None: ...
+
     def start(self) -> None: ...
 
     def poll(self, timeout: float) -> list[ConsoleAction]: ...
@@ -410,6 +435,7 @@ class TerminalConsole:
         self._input_fd = self._input.fileno()
         self._history: list[str] = []
         self._editor = LineEditor(history=self._history)
+        self._completion = CommandCompletion()
         self._decoder = KeyDecoder()
         self._events: queue.Queue[tuple[str, object]] = queue.Queue()
         self._status: StatusSnapshot | None = None
@@ -431,6 +457,10 @@ class TerminalConsole:
         self._target: OutputBox | None = None
         self._spinner_index = 0
         self._spinner_next_at = 0.0
+
+    def set_commands(self, commands: Sequence[Command]) -> None:
+        self._completion.commands = tuple(commands)
+        self._refresh_completion()
 
     def start(self) -> None:
         if self._started:
@@ -511,42 +541,41 @@ class TerminalConsole:
             return None
         selector = Selector(prompt, options)
         self._selector = selector
+        self._completion.clear()
         self._needs_redraw = True
         self._render_if_needed()
         try:
-            while True:
-                try:
-                    ready, _, _ = select.select([self._input_fd], [], [], 0.05)
-                except (OSError, ValueError):
-                    ready = []
-                if not ready:
-                    continue
-                data = self._read_input()
-                if not data:
-                    return None
-                for key in self._decoder.decode(data):
-                    if key.kind == "up":
-                        selector.move(-1)
-                        self._needs_redraw = True
-                    elif key.kind == "down":
-                        selector.move(1)
-                        self._needs_redraw = True
-                    elif key.kind == "enter":
-                        return selector.index
-                    elif key.kind == "ctrl_c":
-                        return None
-                    elif key.kind == "char" and key.text.isdigit():
-                        number = int(key.text)
-                        if number == 0:
-                            return None
-                        chosen = selector.choose(number)
-                        if chosen is not None:
-                            return chosen
-                self._render_if_needed()
+            return self._selector_loop(selector)
         finally:
             self._selector = None
+            self._refresh_completion()
             self._needs_redraw = True
             self._render_if_needed()
+
+    def _selector_loop(self, selector: Selector) -> int | None:
+        """Read keys until one of them answers the numbered selector."""
+        while True:
+            data = self._await_selector_input()
+            if data is None:
+                continue
+            if not data:
+                return None
+            for key in self._decoder.decode(data):
+                handled, answer = _selector_answer(selector, key)
+                if handled:
+                    return answer
+                self._needs_redraw = True
+            self._render_if_needed()
+
+    def _await_selector_input(self) -> bytes | None:
+        """The next chunk typed into the selector, or None while nothing arrived."""
+        try:
+            ready, _, _ = select.select([self._input_fd], [], [], 0.05)
+        except (OSError, ValueError):
+            return None
+        if not ready:
+            return None
+        return self._read_input()
 
     def poll(self, timeout: float) -> list[ConsoleAction]:
         if self._closed:
@@ -705,6 +734,7 @@ class TerminalConsole:
         self._clear_bottom()
         self._saved_editor = self._editor
         self._editor = LineEditor()
+        self._completion.clear()
         self._approval = pending
         request = pending.request
         self._write_lines(
@@ -728,6 +758,7 @@ class TerminalConsole:
         if self._saved_editor is not None:
             self._editor = self._saved_editor
             self._saved_editor = None
+        self._refresh_completion()
         self._needs_redraw = True
 
     def _deny_approvals(self) -> None:
@@ -814,7 +845,54 @@ class TerminalConsole:
         hint = fit_styled(self._hint_text(), limit)
         if hint:
             rows.append(hint)
+        if self._completion.active:
+            rows.extend(self._completion_display(limit, len(rows)))
         return rows, offset + cursor_row, cursor_column
+
+    def _completion_display(self, limit: int, used_rows: int) -> list[str]:
+        """The drop-down rows: a scrolling window of the matching commands."""
+        completion = self._completion
+        total = len(completion.options)
+        budget = self._completion_budget(used_rows)
+        if not total or budget <= 0:
+            return []
+        size = total if total <= budget else max(1, budget - 2)
+        view = completion.window(size)
+        if view is None:
+            return []
+        name_width = max(len(command.name) for command in completion.options)
+        rows: list[str] = []
+        if view.start > 0:
+            rows.append(_dim(_fit(f"  … {view.start} above", limit)))
+        for offset, command in enumerate(view.options):
+            marker = ">" if view.start + offset == view.index else " "
+            rows.append(
+                self._completion_option_line(f"{marker} ", command, limit, name_width)
+            )
+        hidden = total - view.end
+        if hidden > 0:
+            rows.append(_dim(_fit(f"  … {hidden} more", limit)))
+        return rows[:budget]
+
+    def _completion_budget(self, used_rows: int) -> int:
+        """Rows the drop-down may take, keeping the prompt and status on screen."""
+        size = shutil.get_terminal_size((80, 24))
+        return min(_COMPLETION_ROWS, max(1, size.lines - used_rows - 1))
+
+    def _completion_option_line(
+        self,
+        prefix: str,
+        command: Command,
+        width: int,
+        name_width: int,
+    ) -> str:
+        room = max(0, width - len(prefix))
+        name = _fit(command.name.ljust(name_width), room)
+        styled = f"{prefix}{SKILL_NAME_ANSI}{name}{ANSI_RESET}"
+        available = room - len(name) - 2
+        if available <= 0 or len(command.name) > room:
+            return styled
+        return f"{styled}  {_fit(command.description, available)}"
 
     def _content_width(self) -> int:
         """Columns a transcript row may use, leaving the last cell free."""
@@ -937,6 +1015,8 @@ class TerminalConsole:
             return f"Type y/yes or n/no, then Enter (Ctrl+C denies){suffix}"
         if self._busy:
             return f"{self._thinking_text()}{self._busy_suffix()}"
+        if self._completion.active:
+            return "↑/↓ select · Tab complete · Enter accept and run"
         if self._outputs:
             return "Ctrl+O toggles the selected block · Ctrl+I/Ctrl+P picks another"
         return ""
@@ -965,6 +1045,8 @@ class TerminalConsole:
         self._needs_redraw = True
 
     def _handle_key(self, key: Key) -> ConsoleAction | None:
+        if self._completion.active and key.kind in _COMPLETION_KEYS:
+            return self._handle_completion_key(key)
         if key.kind == "ctrl_i":
             # Ctrl+I/Ctrl+P move the selector, so no chord has to be held
             # down and the arrows keep belonging to the prompt
@@ -978,6 +1060,7 @@ class TerminalConsole:
             return None
         if key.kind in _EDIT_KEYS:
             self._editor.handle(key)
+            self._refresh_completion()
             self._needs_redraw = True
             return None
         if key.kind == "enter":
@@ -990,8 +1073,37 @@ class TerminalConsole:
             return self._handle_clear_queue()
         return None
 
+    def _handle_completion_key(self, key: Key) -> ConsoleAction | None:
+        """Keys the drop-down owns while it is open.
+
+        Tab completes into the prompt, Enter completes and submits, and the
+        arrows move the highlight instead of browsing history.
+        """
+        if key.kind == "enter":
+            self._accept_completion()
+            return self._handle_enter()
+        if key.kind == "ctrl_i":
+            self._accept_completion()
+            return None
+        self._completion.move(-1 if key.kind == "up" else 1)
+        self._needs_redraw = True
+        return None
+
+    def _accept_completion(self) -> None:
+        """Put the highlighted command in the prompt, without submitting it."""
+        text = self._completion.accept()
+        if not text:
+            return
+        self._editor.set_text(text)
+        self._refresh_completion()
+        self._needs_redraw = True
+
+    def _refresh_completion(self) -> None:
+        self._completion.refresh(self._editor.buffer)
+
     def _handle_enter(self) -> ConsoleAction | None:
         text = self._editor.accept()
+        self._refresh_completion()
         if self._approval is not None:
             self._resolve_approval(text.strip().lower() in {"y", "yes"})
             return None
@@ -1010,6 +1122,7 @@ class TerminalConsole:
             return ConsoleAction("clear_queue")
         if self._editor.buffer:
             self._editor.clear()
+            self._refresh_completion()
             self._needs_redraw = True
             return None
         return ConsoleAction("exit")
@@ -1021,6 +1134,7 @@ class TerminalConsole:
             return ConsoleAction("clear_queue")
         if self._editor.buffer:
             self._editor.delete()
+            self._refresh_completion()
             self._needs_redraw = True
             return None
         if self._queued:
@@ -1097,6 +1211,8 @@ class TerminalConsole:
             # the box scrolled out of reach: fall back to appending it below
             self._print_box(box)
 
+
+_COMPLETION_KEYS = frozenset({"up", "down", "ctrl_i", "enter"})
 
 _EDIT_KEYS = frozenset(
     {
