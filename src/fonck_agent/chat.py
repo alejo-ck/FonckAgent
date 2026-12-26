@@ -27,6 +27,10 @@ from fonck_agent.ui import (
     PlainPresenter,
     StatusSnapshot,
     format_progress,
+    format_token_split,
+    output_box_title,
+    progress_detail,
+    progress_kind,
 )
 
 InputFunction = Callable[[str], str]
@@ -54,6 +58,8 @@ Any other input starts a new objective in the current session.
 Input keys:
   Up / Down             Browse previous prompts
   Left / Right          Move the cursor
+  Ctrl+I / Ctrl+P       Move the shell block selector up / down
+  Ctrl+O                Expand or collapse the selected shell output block
   Ctrl+G or Ctrl+Q      Clear queued prompts while an objective is running
   Ctrl+C / Ctrl+D       Clear the queue while working; exit when idle on an empty prompt
 While an objective runs, keep typing and press Enter to queue prompts."""
@@ -468,6 +474,8 @@ class ChatInterface:
         errors = self._worker_errors
         self._worker_errors = []
         if errors:
+            # a failed objective must not leave its last step on the hint line
+            self._update_status()
             self._console.print(f"Error: {errors[0]}")
             return
         self._show_final_response()
@@ -481,6 +489,7 @@ class ChatInterface:
                 progress_handler=self._on_progress,
             )
         except (OrchestrationError, SessionStorageError) as exc:
+            self._update_status()
             self.presenter.print(f"Error: {exc}")
             return
         self._show_final_response()
@@ -495,15 +504,31 @@ class ChatInterface:
                 progress_handler=self._on_progress,
             )
         except (OrchestrationError, SessionStorageError) as exc:
+            self._update_status()
             self.presenter.print(f"Error: {exc}")
             return
         self._show_final_response()
 
     def _on_progress(self, event: ProgressEvent) -> None:
-        self.presenter.print(format_progress(event, model_label=self.model_label))
-        self._update_status(iteration=event.iteration, phase=event.phase)
+        self.presenter.print_styled(
+            format_progress(event, model_label=self.model_label),
+            kind=progress_kind(event),
+        )
+        if event.output:
+            self.presenter.print_output(output_box_title(event), event.output)
+        self._update_status(
+            iteration=event.iteration,
+            phase=event.phase,
+            step=progress_detail(event, model_label=self.model_label),
+        )
 
-    def _update_status(self, *, iteration: int | None = None, phase: str = "") -> None:
+    def _update_status(
+        self,
+        *,
+        iteration: int | None = None,
+        phase: str = "",
+        step: str = "",
+    ) -> None:
         if self.session is None:
             return
         progress = self.orchestrator.objective_progress(self.session)
@@ -514,13 +539,12 @@ class ChatInterface:
                 model_label=self.model_label or "model",
                 iteration=current_iteration,
                 max_iterations=self.orchestrator.max_iterations,
-                objective_tokens=progress.objective_tokens,
-                token_budget=progress.token_budget,
                 context_tokens=progress.context_tokens,
                 context_limit_tokens=progress.context_limit_tokens,
-                session_tokens=self.session.usage.total_tokens,
+                session_usage=self.session.usage,
                 version=__version__,
                 phase=phase,
+                step=step,
             )
         )
 
@@ -546,8 +570,7 @@ class ChatInterface:
                 self.presenter.print(response)
             usage = self.session.usage
             self.presenter.print(
-                f"Tokens: {usage.total_tokens}; cache hits: {usage.cache_hit_tokens}; "
-                f"cache misses: {usage.cache_miss_tokens}"
+                f"Tokens: {usage.total_tokens}; {format_token_split(usage)}"
             )
 
     def _approve(self, request: ShellRequest) -> bool:

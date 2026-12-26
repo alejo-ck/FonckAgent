@@ -77,7 +77,6 @@ def build_runtime(settings: Settings, model: ModelAdapter | None = None) -> Runt
         repository=repository,
         shell=shell,
         max_iterations=settings.max_iterations,
-        token_budget=settings.token_budget,
         loop_repetition_limit=settings.loop_repetition_limit,
         context_limit_tokens=settings.context_limit_tokens,
         auto_compaction=settings.auto_compaction,

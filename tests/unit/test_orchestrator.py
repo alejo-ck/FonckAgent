@@ -17,12 +17,13 @@ from fonck_agent.orchestrator import (
     AgentOrchestrator,
     OrchestrationError,
     ProgressEvent,
+    _shell_output_lines,
 )
 from fonck_agent.policy import TrustedRootPolicy
 from fonck_agent.sessions.models import SessionStatus
 from fonck_agent.sessions.repository import SQLiteSessionRepository
 from fonck_agent.skills import SkillRegistry
-from fonck_agent.tools.shell import ShellTool
+from fonck_agent.tools.shell import ShellResult, ShellTool
 
 
 def _skill_registry(root: Path, *, name: str = "demo") -> SkillRegistry:
@@ -157,41 +158,84 @@ def test_multiple_tool_calls_are_answered_sequentially(data_dir: Path, workspace
     assert result.status is SessionStatus.COMPLETED
 
 
-@pytest.mark.parametrize(
-    ("limits", "message", "last_iteration", "last_tokens"),
-    [
-        ({"max_iterations": 1}, "Maximum model iterations", 1, 10),
-        ({"token_budget": 5}, "token budget", 1, 10),
-    ],
-)
-def test_execution_budgets_fail_cleanly(
-    limits: dict[str, int],
-    message: str,
-    last_iteration: int,
-    last_tokens: int,
-    data_dir: Path,
-    workspace: Path,
-) -> None:
+def test_iteration_budget_fails_cleanly(data_dir: Path, workspace: Path) -> None:
     repository = SQLiteSessionRepository(data_dir / "sessions.db")
     session = repository.create_session(workspace)
     orchestrator = _orchestrator(
         repository,
         workspace,
         [_tool_response("call-1", "printf bounded"), ModelResponse(content="Too late")],
-        **limits,
+        max_iterations=1,
     )
     events: list[ProgressEvent] = []
 
-    with pytest.raises(OrchestrationError, match=message):
+    with pytest.raises(OrchestrationError, match="Maximum model iterations"):
         orchestrator.run(session, "Exceed a budget", progress_handler=events.append)
 
     restored = repository.get_session(session.id)
     assert restored.status is SessionStatus.FAILED
     assert restored.next_action == "failed"
-    assert message.lower() in restored.events[-1].payload["message"].lower()
+    assert "maximum model iterations" in restored.events[-1].payload["message"].lower()
     assert events[-1].phase == "tool.finish"
-    assert events[-1].iteration == last_iteration
-    assert events[-1].objective_tokens == last_tokens
+    assert events[-1].iteration == 1
+    assert _token_kinds(restored.usage) == (0, 10, 0)
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        (
+            TokenUsage(
+                prompt_tokens=11_000_000,
+                completion_tokens=250_000,
+                total_tokens=11_250_000,
+                cache_hit_tokens=10_000_000,
+                cache_miss_tokens=1_000_000,
+            ),
+            (10_000_090, 1_000_010, 250_010),
+        ),
+        (TokenUsage(prompt_tokens=800, completion_tokens=40, total_tokens=840), (90, 810, 50)),
+    ],
+)
+def test_session_usage_accumulates_by_token_kind_without_a_token_limit(
+    usage: TokenUsage,
+    expected: tuple[int, int, int],
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    first = ModelResponse(
+        content="First",
+        usage=TokenUsage(
+            prompt_tokens=100,
+            completion_tokens=10,
+            total_tokens=110,
+            cache_hit_tokens=90,
+            cache_miss_tokens=10,
+        ),
+    )
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [first, ModelResponse(content="Second", usage=usage)],
+    )
+
+    orchestrator.run(session, "First objective")
+    orchestrator.run(session, "Second objective")
+
+    assert _token_kinds(session.usage) == expected
+    assert session.usage.total_tokens == 110 + usage.total_tokens
+    assert orchestrator.objective_progress(session).iterations == 1
+    assert session.status is SessionStatus.COMPLETED
+
+
+def _token_kinds(usage: TokenUsage) -> tuple[int, int, int]:
+    return (
+        usage.cached_input_tokens,
+        usage.uncached_input_tokens,
+        usage.output_tokens,
+    )
 
 
 def test_repetitive_action_opens_circuit_breaker_before_executing_it_again(
@@ -344,9 +388,8 @@ def test_progress_events_follow_phase_order_for_direct_answer(
 
     assert [event.phase for event in events] == ["model.request", "model.response"]
     assert [event.iteration for event in events] == [1, 1]
-    assert events[-1].objective_tokens == 4
+    assert session.usage.total_tokens == 4
     assert events[-1].max_iterations == orchestrator.max_iterations
-    assert events[-1].token_budget == orchestrator.token_budget
 
 
 def test_progress_events_follow_phase_order_for_tool_call(
@@ -380,6 +423,97 @@ def test_progress_events_follow_phase_order_for_tool_call(
     assert "exit 0" in events[3].message
 
 
+def test_shell_finish_event_carries_the_command_output(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [
+            _tool_response("call-1", "printf 'first\\nsecond'"),
+            ModelResponse(content="Done", usage=TokenUsage(total_tokens=5)),
+        ],
+    )
+    events: list[ProgressEvent] = []
+
+    orchestrator.run(session, "Run a command", progress_handler=events.append)
+
+    finish = next(event for event in events if event.phase == "tool.finish")
+    assert finish.output == ("first", "second")
+    assert all(event.output == () for event in events if event.phase != "tool.finish")
+
+
+def test_multiline_command_keeps_the_progress_row_on_one_line(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    command = "cat > notes.txt <<'EOF'\nalpha\nbeta\nEOF\nwc -l notes.txt"
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    orchestrator = _orchestrator(
+        repository,
+        workspace,
+        [
+            _tool_response("call-1", command),
+            ModelResponse(content="Done", usage=TokenUsage(total_tokens=5)),
+        ],
+    )
+    events: list[ProgressEvent] = []
+
+    orchestrator.run(session, "Write notes", progress_handler=events.append)
+
+    start = next(event for event in events if event.phase == "tool.start")
+    # a heredoc must not be pasted into the transcript row, or into the status
+    # bar step: the row stays the opener and the body is the expandable block
+    assert start.message == "running shell: cat > notes.txt <<'EOF' …"
+    assert "\n" not in start.message
+    assert start.output == (
+        "cat > notes.txt <<'EOF'",
+        "alpha",
+        "beta",
+        "EOF",
+        "wc -l notes.txt",
+    )
+
+
+def test_shell_output_lines_report_failures_truncation_and_stderr() -> None:
+    result = ShellResult(
+        command="ls",
+        working_directory=Path("."),
+        status="failed",
+        approval="auto",
+        stdout="out\n",
+        stderr="warning\n",
+        stdout_truncated=True,
+        timed_out=True,
+        duration_seconds=2.5,
+        error="boom",
+    )
+
+    assert _shell_output_lines(result) == (
+        "timed out after 2.50s",
+        "error: boom",
+        "out",
+        "… output truncated",
+        "! warning",
+    )
+
+
+def test_shell_output_lines_note_when_a_command_prints_nothing() -> None:
+    result = ShellResult(
+        command="true",
+        working_directory=Path("."),
+        status="completed",
+        approval="auto",
+        exit_code=0,
+    )
+
+    assert _shell_output_lines(result) == ("(no output)",)
+
+
 @pytest.mark.parametrize("outcome", ["completed", "failed", "paused"])
 def test_objective_progress_matches_persisted_events(
     outcome: str,
@@ -399,7 +533,7 @@ def test_objective_progress_matches_persisted_events(
         limits: dict[str, int] = {}
     elif outcome == "failed":
         responses = [_tool_response("call-1", "printf done", tokens=12)]
-        limits = {"token_budget": 1}
+        limits = {"max_iterations": 1}
     else:
         responses = [_tool_response("call-1", "printf done", tokens=12)]
         limits = {}
@@ -433,7 +567,6 @@ def test_objective_progress_matches_persisted_events(
         for event in response_events[-1:]
     )
     assert progress.iterations == len(response_events)
-    assert progress.objective_tokens == restored.usage.total_tokens
     assert progress.context_limit_tokens == orchestrator.context_limit_tokens
     if outcome == "completed":
         assert expected_context == 10
@@ -926,7 +1059,6 @@ def test_auto_compaction_runs_before_next_model_request_and_resumes(
     assert result.usage.total_tokens == 150
     progress = orchestrator.objective_progress(result)
     assert progress.iterations == 2
-    assert progress.objective_tokens == 150
     assert len(adapter.requests) == 3
     compaction_messages, compaction_tools = adapter.requests[1]
     assert compaction_tools == ()

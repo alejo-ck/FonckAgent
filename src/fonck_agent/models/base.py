@@ -35,6 +35,18 @@ class TokenUsage:
     cache_hit_tokens: int = 0
     cache_miss_tokens: int = 0
 
+    @property
+    def cached_input_tokens(self) -> int:
+        return self.cache_hit_tokens
+
+    @property
+    def uncached_input_tokens(self) -> int:
+        return max(self.prompt_tokens - self.cache_hit_tokens, 0)
+
+    @property
+    def output_tokens(self) -> int:
+        return self.completion_tokens
+
 
 @dataclass(frozen=True, slots=True)
 class ModelResponse:

@@ -19,6 +19,7 @@ from fonck_agent.sessions.repository import SessionStorageError, SQLiteSessionRe
 from fonck_agent.skills import SkillRegistry
 from fonck_agent.terminal import ConsoleAction
 from fonck_agent.tools.shell import ShellTool
+from fonck_agent.ui import StatusSnapshot
 
 
 def _skill_registry(root: Path, *, name: str = "demo") -> SkillRegistry:
@@ -173,6 +174,12 @@ def test_final_response_uses_presenter_final_hook(
         def print(self, message: str) -> None:
             events.append(("print", message))
 
+        def print_styled(self, message: str, *, kind: str = "") -> None:
+            events.append(("styled", message))
+
+        def print_output(self, title: str, lines: object) -> None:
+            events.append(("output", title))
+
         def print_final(self, message: str) -> None:
             events.append(("final", message))
 
@@ -205,6 +212,154 @@ def test_final_response_uses_presenter_final_hook(
 
     assert ("final", "Task done") in events
     assert any(kind == "print" and message.startswith("Tokens:") for kind, message in events)
+    assert any(
+        kind == "print" and message == "Tokens: 0; cached 0 | uncached 0 | out 0"
+        for kind, message in events
+    )
+
+
+def test_tool_activity_is_styled_and_its_output_lands_in_a_box(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    styled: list[tuple[str, str]] = []
+    boxes: list[tuple[str, tuple[str, ...]]] = []
+
+    class BoxPresenter:
+        def print(self, message: str) -> None:
+            pass
+
+        def print_styled(self, message: str, *, kind: str = "") -> None:
+            styled.append((kind, message))
+
+        def print_output(self, title: str, lines: object) -> None:
+            boxes.append((title, tuple(lines)))
+
+        def print_final(self, message: str) -> None:
+            pass
+
+        def update_status(self, snapshot: object) -> None:
+            pass
+
+        def suspend(self) -> None:
+            pass
+
+        def resume(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    responses = [
+        ModelResponse(
+            content="",
+            tool_calls=(ToolCall(id="call-1", name="shell", arguments={"command": "printf hi"}),),
+        ),
+        ModelResponse(content="Done"),
+    ]
+    chat = ChatInterface(
+        repository=repository,
+        orchestrator=AgentOrchestrator(
+            model=FakeModelAdapter(responses),
+            repository=repository,
+            shell=ShellTool(TrustedRootPolicy((workspace,))),
+        ),
+        input_fn=scripted_input(iter(["Print hi", "/exit"])),
+        presenter=BoxPresenter(),
+    )
+
+    chat.run(session)
+
+    tool_lines = [message for kind, message in styled if kind == "tool"]
+    assert any("running shell: printf hi" in line for line in tool_lines)
+    assert any("shell finished (exit 0" in line for line in tool_lines)
+    assert all(kind == "tool" for kind, _message in styled if "shell" in _message)
+    assert any(kind == "" for kind, message in styled if "requesting" in message)
+    assert len(boxes) == 1
+    title, lines = boxes[0]
+    assert title.startswith("shell finished (exit 0")
+    assert title.endswith("· 1 line")
+    assert lines == ("hi",)
+
+
+def test_a_multiline_command_becomes_a_block_instead_of_transcript_rows(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    styled: list[str] = []
+    boxes: list[tuple[str, tuple[str, ...]]] = []
+
+    class BoxPresenter:
+        def print(self, message: str) -> None:
+            pass
+
+        def print_styled(self, message: str, *, kind: str = "") -> None:
+            styled.append(message)
+
+        def print_output(self, title: str, lines: object) -> None:
+            boxes.append((title, tuple(lines)))
+
+        def print_final(self, message: str) -> None:
+            pass
+
+        def update_status(self, snapshot: object) -> None:
+            pass
+
+        def suspend(self) -> None:
+            pass
+
+        def resume(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    command = "cat > notes.txt <<'EOF'\nalpha\nbeta\nEOF\nwc -l notes.txt"
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    chat = ChatInterface(
+        repository=repository,
+        orchestrator=AgentOrchestrator(
+            model=FakeModelAdapter(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=(
+                            ToolCall(
+                                id="call-1",
+                                name="shell",
+                                arguments={"command": command},
+                            ),
+                        ),
+                    ),
+                    ModelResponse(content="Done"),
+                ]
+            ),
+            repository=repository,
+            shell=ShellTool(TrustedRootPolicy((workspace,))),
+        ),
+        input_fn=scripted_input(iter(["Write notes", "/exit"])),
+        presenter=BoxPresenter(),
+    )
+
+    chat.run(session)
+
+    assert all("\n" not in message for message in styled)
+    assert any(
+        message.endswith("running shell: cat > notes.txt <<'EOF' …")
+        for message in styled
+    )
+    command_title, command_lines = boxes[0]
+    assert command_title == "running shell: cat > notes.txt <<'EOF' … · 5 lines"
+    assert command_lines == (
+        "cat > notes.txt <<'EOF'",
+        "alpha",
+        "beta",
+        "EOF",
+        "wc -l notes.txt",
+    )
 
 
 def test_prompt_suspends_presenter_while_reading_input(
@@ -216,6 +371,12 @@ def test_prompt_suspends_presenter_while_reading_input(
     class RecordingPresenter:
         def print(self, message: str) -> None:
             events.append(("print", message))
+
+        def print_styled(self, message: str, *, kind: str = "") -> None:
+            events.append(("styled", message))
+
+        def print_output(self, title: str, lines: object) -> None:
+            events.append(("output", title))
 
         def update_status(self, snapshot: object) -> None:
             events.append("status")
@@ -326,7 +487,28 @@ def test_objective_renders_progress_lines_and_status_updates(
     chat, output = _interface(
         repository,
         workspace,
-        [ModelResponse(tool_calls=(call,)), ModelResponse(content="Done")],
+        [
+            ModelResponse(
+                tool_calls=(call,),
+                usage=TokenUsage(
+                    prompt_tokens=100,
+                    completion_tokens=10,
+                    total_tokens=110,
+                    cache_hit_tokens=90,
+                    cache_miss_tokens=10,
+                ),
+            ),
+            ModelResponse(
+                content="Done",
+                usage=TokenUsage(
+                    prompt_tokens=200,
+                    completion_tokens=20,
+                    total_tokens=220,
+                    cache_hit_tokens=150,
+                    cache_miss_tokens=50,
+                ),
+            ),
+        ],
         ["Run a command", "/exit"],
         model_label="deepseek-api/deepseek-flash",
     )
@@ -342,7 +524,11 @@ def test_objective_renders_progress_lines_and_status_updates(
         if line.startswith(f"session {session.id} | fonck {fonck_agent.__version__} |")
     ]
     assert len(status_lines) >= 4
-    assert any("ctx " in line and "objective " in line for line in status_lines)
+    assert any(
+        "ctx " in line and "tokens 330 (cached 240 | uncached 60 | out 30)" in line
+        for line in status_lines
+    )
+    assert "Tokens: 330; cached 240 | uncached 60 | out 30" in output
 
 
 @pytest.mark.parametrize("inputs", [["/exit"], []])
@@ -857,7 +1043,10 @@ def test_auto_compaction_renders_progress_and_status_updates(
 
     assert "[iter 2/1000] compacting context…" in output
     assert any("context compacted (1 messages summarized)" in line for line in output)
-    assert any(line.startswith(f"session {session.id} |") and "objective " in line for line in output)
+    assert any(
+        line.startswith(f"session {session.id} |") and "tokens " in line
+        for line in output
+    )
     assert [event for event in session.events if event.kind == "context.compacted"]
     assert "Done after auto compaction" in output
 
@@ -897,6 +1086,7 @@ class _QueueConsole:
         self.queued_counts: list[int] = []
         self.busy_states: list[bool] = []
         self.messages: list[str] = []
+        self.outputs: list[str] = []
         self.statuses: list[object] = []
         self.approvals: list[object] = []
         self.closed = False
@@ -940,6 +1130,12 @@ class _QueueConsole:
 
     def print(self, message: str) -> None:
         self.messages.append(message)
+
+    def print_styled(self, message: str, *, kind: str = "") -> None:
+        self.messages.append(message)
+
+    def print_output(self, title: str, lines: object) -> None:
+        self.outputs.append(title)
 
     def print_skill(
         self,
@@ -1124,6 +1320,7 @@ class _ScriptedConsole:
         self.actions = list(actions)
         self.selection = selection
         self.messages: list[str] = []
+        self.outputs: list[str] = []
         self.selections: list[tuple[str, list[tuple[str, str]]]] = []
         self.closed = False
 
@@ -1150,6 +1347,12 @@ class _ScriptedConsole:
 
     def print(self, message: str) -> None:
         self.messages.append(message)
+
+    def print_styled(self, message: str, *, kind: str = "") -> None:
+        self.messages.append(message)
+
+    def print_output(self, title: str, lines: object) -> None:
+        self.outputs.append(title)
 
     def print_skill(
         self,
@@ -1342,3 +1545,126 @@ def test_interactive_approval_is_routed_through_console(data_dir: Path) -> None:
     assert (session.workspace / "approved.txt").read_text() == "approved"
     assert "Approval complete" in console.messages
     assert session.status.value == "completed"
+
+
+def test_status_snapshots_carry_the_step_the_agent_is_on(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    snapshots: list[StatusSnapshot] = []
+
+    class SnapshotPresenter:
+        def print(self, message: str) -> None:
+            pass
+
+        def print_styled(self, message: str, *, kind: str = "") -> None:
+            pass
+
+        def print_output(self, title: str, lines: object) -> None:
+            pass
+
+        def print_final(self, message: str) -> None:
+            pass
+
+        def update_status(self, snapshot: StatusSnapshot) -> None:
+            snapshots.append(snapshot)
+
+        def suspend(self) -> None:
+            pass
+
+        def resume(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    chat = ChatInterface(
+        repository=repository,
+        orchestrator=AgentOrchestrator(
+            model=FakeModelAdapter(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=(
+                            ToolCall(
+                                id="call-1",
+                                name="shell",
+                                arguments={"command": "printf hi"},
+                            ),
+                        ),
+                    ),
+                    ModelResponse(content="Done"),
+                ]
+            ),
+            repository=repository,
+            shell=ShellTool(TrustedRootPolicy((workspace,))),
+        ),
+        input_fn=scripted_input(iter(["Do the task", "/exit"])),
+        presenter=SnapshotPresenter(),
+        model_label="fake/model",
+    )
+
+    chat.run(session)
+
+    steps = [snapshot.step for snapshot in snapshots]
+    assert "requesting fake/model…" in steps
+    assert "running shell: printf hi" in steps
+    assert any(step.startswith("shell finished (exit 0") for step in steps)
+    # the completed objective must not leave its last step on screen
+    assert steps[-1] == ""
+
+
+def test_a_failing_model_step_does_not_stay_on_screen(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    steps: list[str] = []
+
+    class StepPresenter:
+        def print(self, message: str) -> None:
+            pass
+
+        def print_styled(self, message: str, *, kind: str = "") -> None:
+            pass
+
+        def print_output(self, title: str, lines: object) -> None:
+            pass
+
+        def print_final(self, message: str) -> None:
+            pass
+
+        def update_status(self, snapshot: StatusSnapshot) -> None:
+            steps.append(snapshot.step)
+
+        def suspend(self) -> None:
+            pass
+
+        def resume(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class BrokenAdapter:
+        def generate(self, messages: object, tools: object = ()) -> ModelResponse:
+            raise ModelProviderError("boom")
+
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    chat = ChatInterface(
+        repository=repository,
+        orchestrator=AgentOrchestrator(
+            model=BrokenAdapter(),
+            repository=repository,
+            shell=ShellTool(TrustedRootPolicy((workspace,))),
+        ),
+        input_fn=scripted_input(iter(["Do the task", "/exit"])),
+        presenter=StepPresenter(),
+    )
+
+    chat.run(session)
+
+    assert "requesting model…" in steps
+    assert steps[-1] == ""

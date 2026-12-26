@@ -9,7 +9,6 @@ DEFAULT_TRUSTED_ROOT = "~/Workspace"
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_MAX_ITERATIONS = 1_000
-DEFAULT_TOKEN_BUDGET = 10_000_000
 DEFAULT_LOOP_REPETITION_LIMIT = 3
 DEFAULT_SHELL_TIMEOUT_SECONDS = 60.0
 DEFAULT_SHELL_OUTPUT_LIMIT_BYTES = 65_536
@@ -77,7 +76,6 @@ class Settings:
     request_timeout_seconds: float
     max_retries: int
     max_iterations: int
-    token_budget: int
     loop_repetition_limit: int
     shell_timeout_seconds: float
     shell_output_limit_bytes: int
@@ -99,7 +97,6 @@ class FileConfig:
     request_timeout_seconds: float
     max_retries: int
     max_iterations: int
-    token_budget: int
     loop_repetition_limit: int
     shell_timeout_seconds: float
     shell_output_limit_bytes: int
@@ -155,7 +152,6 @@ def load_settings(
         request_timeout_seconds=file_config.request_timeout_seconds,
         max_retries=file_config.max_retries,
         max_iterations=file_config.max_iterations,
-        token_budget=file_config.token_budget,
         loop_repetition_limit=file_config.loop_repetition_limit,
         shell_timeout_seconds=file_config.shell_timeout_seconds,
         shell_output_limit_bytes=file_config.shell_output_limit_bytes,
@@ -304,10 +300,6 @@ def _load_file_config(config_file: Path) -> FileConfig:
         max_iterations=_positive_int(
             data.get("max_iterations", DEFAULT_MAX_ITERATIONS),
             "max_iterations",
-        ),
-        token_budget=_positive_int(
-            data.get("token_budget", DEFAULT_TOKEN_BUDGET),
-            "token_budget",
         ),
         loop_repetition_limit=_at_least_two_int(
             data.get("loop_repetition_limit", DEFAULT_LOOP_REPETITION_LIMIT),
