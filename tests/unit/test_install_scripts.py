@@ -28,6 +28,21 @@ def _run(
     )
 
 
+def _run_piped(
+    script: Path, args: list[str], *, env: dict[str, str], cwd: Path
+) -> subprocess.CompletedProcess[str]:
+    """Run ``script`` as ``bash -s`` with its body on stdin, as curl piping does."""
+    return subprocess.run(
+        ["bash", "-s", "--", *args],
+        input=script.read_text(encoding="utf-8"),
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=cwd,
+        check=False,
+    )
+
+
 @pytest.mark.parametrize("script", SCRIPTS, ids=lambda path: path.name)
 def test_script_syntax_is_valid(script: Path) -> None:
     if not script.exists():
@@ -210,8 +225,9 @@ def test_install_verifies_the_installed_binary(tmp_path: Path) -> None:
     assert f"ok: {bin_dir}/fonck --version" in output
     assert f"ok: {bin_dir}/fonck --help" in output
     assert f"ok: {bin_dir}/fonck models show" in output
-    assert "tool install --force git+ssh://git@github.com/alejo-ck/FonckAgent" in (
-        _install_log(tmp_path)
+    assert (
+        "tool install --force git+https://github.com/alejo-ck/FonckAgent"
+        in _install_log(tmp_path)
     )
 
 
@@ -259,3 +275,78 @@ def test_install_no_verify_skips_the_verification_commands(tmp_path: Path) -> No
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Verifying" not in result.stdout
     assert not (bin_dir / "fonck").exists()
+
+
+def test_piped_install_uses_the_https_source(tmp_path: Path) -> None:
+    env, bin_dir = _stub_install_env(tmp_path)
+
+    result = _run_piped(
+        REPO_ROOT / "scripts" / "install.sh", [], env=env, cwd=tmp_path
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "unbound variable" not in output
+    assert (
+        "tool install --force git+https://github.com/alejo-ck/FonckAgent"
+        in _install_log(tmp_path)
+    )
+    assert f"ok: {bin_dir}/fonck --version" in output
+
+
+def test_piped_install_rejects_from_dot(tmp_path: Path) -> None:
+    env, _ = _stub_install_env(tmp_path)
+
+    result = _run_piped(
+        REPO_ROOT / "scripts" / "install.sh", ["--from", "."], env=env, cwd=tmp_path
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 2, output
+    assert "--from ." in output
+    assert "piped into bash" in output
+    assert "tool install" not in _install_log(tmp_path)
+
+
+def test_install_from_dot_resolves_the_checkout(tmp_path: Path) -> None:
+    env, _ = _stub_install_env(tmp_path)
+
+    result = _run(
+        REPO_ROOT / "scripts" / "install.sh",
+        ["--from", ".", "--no-verify"],
+        env=env,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"tool install --force {REPO_ROOT}" in _install_log(tmp_path)
+
+
+def test_install_ssh_flag_uses_the_ssh_source(tmp_path: Path) -> None:
+    env, _ = _stub_install_env(tmp_path)
+
+    result = _run(
+        REPO_ROOT / "scripts" / "install.sh", ["--ssh", "--no-verify"], env=env, cwd=tmp_path
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (
+        "tool install --force git+ssh://git@github.com/alejo-ck/FonckAgent"
+        in _install_log(tmp_path)
+    )
+
+
+def test_install_rejects_ssh_combined_with_from(tmp_path: Path) -> None:
+    env, _ = _stub_install_env(tmp_path)
+
+    result = _run(
+        REPO_ROOT / "scripts" / "install.sh",
+        ["--ssh", "--from", "/tmp", "--no-verify"],
+        env=env,
+        cwd=tmp_path,
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 2, output
+    assert "--ssh cannot be combined with --from" in output
+    assert "tool install" not in _install_log(tmp_path)

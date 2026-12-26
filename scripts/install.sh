@@ -2,8 +2,8 @@
 # Installs fonck as a user-level uv tool so it runs from any terminal.
 set -euo pipefail
 
-DEFAULT_SOURCE="git+ssh://git@github.com/alejo-ck/FonckAgent"
-HTTPS_SOURCE="git+https://github.com/alejo-ck/FonckAgent"
+DEFAULT_SOURCE="git+https://github.com/alejo-ck/FonckAgent"
+SSH_SOURCE="git+ssh://git@github.com/alejo-ck/FonckAgent"
 PACKAGE="fonck-agent"
 
 usage() {
@@ -13,11 +13,19 @@ Usage: scripts/install.sh [OPTIONS]
 Installs FonckAgent as a user-level CLI with `uv tool install`. The installed
 `fonck` refreshes itself from the same source every time it starts.
 
+Run it from a checkout, or straight from GitHub without cloning:
+
+  ./scripts/install.sh
+  curl -fsSL https://raw.githubusercontent.com/alejo-ck/FonckAgent/main/scripts/install.sh | bash
+
 Options:
   --from <path-or-url>  Install from a local checkout or a git URL
-                        (default: git+ssh://git@github.com/alejo-ck/FonckAgent).
+                        (default: git+https://github.com/alejo-ck/FonckAgent).
                         Use `--from .` to install the checkout that contains
-                        this script.
+                        this script; it is rejected when the script is piped.
+  --ssh                 Install from git+ssh://git@github.com/alejo-ck/FonckAgent
+                        instead of the HTTPS source (needs a GitHub SSH key).
+                        Cannot be combined with --from.
   --no-verify           Skip the post-install verification commands.
   -h, --help            Show this message.
 
@@ -26,7 +34,8 @@ commands printing the current configuration.
 USAGE
 }
 
-source_spec="$DEFAULT_SOURCE"
+source_spec=""
+use_ssh=0
 verify=1
 
 while [ $# -gt 0 ]; do
@@ -38,6 +47,10 @@ while [ $# -gt 0 ]; do
       ;;
     --from=*)
       source_spec="${1#--from=}"
+      shift
+      ;;
+    --ssh)
+      use_ssh=1
       shift
       ;;
     --no-verify)
@@ -56,6 +69,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ -n "$source_spec" ] && [ "$use_ssh" -eq 1 ]; then
+  echo "Error: --ssh cannot be combined with --from" >&2
+  exit 2
+fi
+
+if [ -z "$source_spec" ]; then
+  if [ "$use_ssh" -eq 1 ]; then
+    source_spec="$SSH_SOURCE"
+  else
+    source_spec="$DEFAULT_SOURCE"
+  fi
+fi
+
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "Error: this installer supports macOS only. Windows support is tracked as milestone M6; Linux is unverified." >&2
   exit 1
@@ -67,8 +93,21 @@ if ! command -v uv >/dev/null 2>&1; then
   exit 1
 fi
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# BASH_SOURCE is unset when this script is piped into bash, so resolve the
+# script's own directory only when there is a file behind it.
+script_path="${BASH_SOURCE[0]:-}"
+script_dir=""
+if [ -n "$script_path" ]; then
+  script_dir="$(cd "$(dirname "$script_path")" && pwd)"
+fi
+
 if [ "$source_spec" = "." ] || [ "$source_spec" = "./" ]; then
+  if [ -z "$script_dir" ]; then
+    echo "Error: --from . installs the checkout this script sits in, but the" >&2
+    echo "script was piped into bash so there is no checkout. Clone the" >&2
+    echo "repository and run ./scripts/install.sh --from . instead." >&2
+    exit 2
+  fi
   source_spec="$(cd "$script_dir/.." && pwd)"
 fi
 
@@ -120,7 +159,7 @@ echo
 echo "Installed. Start it with: fonck"
 echo "It updates itself from $source_spec on every start; run this script again or"
 echo "just start fonck to pick up new versions. Install from a local checkout with"
-echo "'scripts/install.sh --from .' to keep a working tree's code while developing."
-echo "The HTTPS source works once the repository is public:"
-echo "  scripts/install.sh --from $HTTPS_SOURCE"
-echo "Uninstall with scripts/uninstall.sh (~/.fonck data is left in place)."
+echo "'scripts/install.sh --from .' to keep a working tree's code while developing,"
+echo "or with --ssh ($SSH_SOURCE) if you would rather not use HTTPS."
+echo "Uninstall with scripts/uninstall.sh (~/.fonck data is left in place):"
+echo "  curl -fsSL https://raw.githubusercontent.com/alejo-ck/FonckAgent/main/scripts/uninstall.sh | bash"

@@ -13,20 +13,26 @@ FonckAgent is a general-purpose agentic CLI harness. M1 provides an interactive 
 
 Two ways to run FonckAgent:
 
-- **As an installed CLI (macOS)** — `./scripts/install.sh` puts `fonck` on your `PATH` so it works from any directory and keeps itself up to date. See [Install as a CLI (macOS)](#install-as-a-cli-macos).
+- **As an installed CLI (macOS)** — `./scripts/install.sh`, or `curl -fsSL .../install.sh | bash` without cloning, puts `fonck` on your `PATH` so it works from any directory and keeps itself up to date. See [Install as a CLI (macOS)](#install-as-a-cli-macos).
 - **From a checkout (development)** — `uv run fonck` runs the working tree without installing anything. See [Run from a checkout](#run-from-a-checkout).
 
 ### Install as a CLI (macOS)
 
 Prerequisites: macOS and [`uv`](https://docs.astral.sh/uv/) on `PATH`. The installer refuses to run on other platforms (Windows support is tracked as milestone M6; Linux is unverified).
 
-From a clone of the repository:
+Without cloning anything — the same script, piped straight into `bash`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alejo-ck/FonckAgent/main/scripts/install.sh | bash
+```
+
+Or from a clone of the repository:
 
 ```bash
 ./scripts/install.sh
 ```
 
-That runs `uv tool install --force` against the repository's `main` branch on GitHub (the stable version), so the installed `fonck` is a normal, non-editable install. The script then:
+Both run `uv tool install --force` against the repository's `main` branch on GitHub (the stable version), so the installed `fonck` is a normal, non-editable install. Piping only changes where the script comes from: it never needs a checkout, it needs no SSH key, and it installs the same `git+https://` source. The script then:
 
 - prints the exact `export PATH=...` line if the `uv` tool bin directory is not on your `PATH` yet (or tells you to run `uv tool update-shell`),
 - verifies the installed binary from an unrelated temporary directory by running `fonck --version`, `fonck --help`, and `fonck models show`. Only a failing `--version` aborts the install; the other two are reported as warnings when, for example, no model provider is configured yet,
@@ -44,11 +50,22 @@ Options:
 
 | Option | Effect |
 |---|---|
-| `--from <path-or-url>` | Install from a local checkout or any git URL instead of GitHub `main`. `--from .` installs the checkout that contains the script. |
+| `--from <path-or-url>` | Install from a local checkout or any git URL instead of GitHub `main`. `--from .` installs the checkout that contains the script, so it is rejected when the script is piped into `bash` (there is no checkout behind a pipe) |
+| `--ssh` | Install from `git+ssh://git@github.com/alejo-ck/FonckAgent` instead of the HTTPS source, which needs a GitHub SSH key. Cannot be combined with `--from` |
 | `--no-verify` | Skip the post-install verification commands |
 | `--help` | Show the installer's usage |
 
-The default source is `git+ssh://git@github.com/alejo-ck/FonckAgent` because the repository is private today: the SSH URL requires a GitHub SSH key. Once the repository is public, `./scripts/install.sh --from git+https://github.com/alejo-ck/FonckAgent` works without SSH keys.
+The default source is `git+https://github.com/alejo-ck/FonckAgent`: it is anonymous, needs no SSH key, and is what the `curl` one-liner uses. If you would rather install over SSH, pass `--ssh` to use `git+ssh://git@github.com/alejo-ck/FonckAgent` (a GitHub SSH key is required).
+
+The `curl` line fetches the script from `main`, which is where the installer lives; the installed `fonck` still updates from the source above, so re-running the same one-liner later is a no-op upgrade.
+
+Note that piping a remote script into `bash` runs it before you have read it. To review it first:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alejo-ck/FonckAgent/main/scripts/install.sh -o install.sh
+less install.sh
+bash install.sh
+```
 
 #### Upgrades and auto-update
 
@@ -75,6 +92,8 @@ Opting out of automatic updates:
 
 ```bash
 ./scripts/uninstall.sh
+# or, without a clone:
+curl -fsSL https://raw.githubusercontent.com/alejo-ck/FonckAgent/main/scripts/uninstall.sh | bash
 ```
 
 This runs `uv tool uninstall fonck-agent` and leaves `~/.fonck` (configuration, API keys, sessions, skills) untouched, printing the command to remove it by hand. Running it when `fonck` is already uninstalled is a message, not an error.
@@ -86,7 +105,7 @@ To also delete your data:
 ./scripts/uninstall.sh --purge-data --yes    # no question, for scripts
 ```
 
-`--purge-data` prints the resolved data directory and its top-level entries before asking one `[y/N]` question (default no). When stdin is not a terminal and `--yes` is not given, the data directory is never deleted.
+`--purge-data` prints the resolved data directory and its top-level entries before asking one `[y/N]` question (default no). When stdin is not a terminal and `--yes` is not given — including when the script is piped into `bash` — the data directory is never deleted.
 
 ### Run from a checkout
 
