@@ -51,12 +51,13 @@ def test_load_settings_reads_trusted_roots_and_defaults(
     assert settings.request_timeout_seconds == 60
     assert settings.max_retries == 2
     assert settings.max_iterations == 1_000
-    assert settings.token_budget == 10_000_000
     assert settings.loop_repetition_limit == 3
     assert settings.context_limit_tokens == 200_000
     assert settings.auto_compaction is True
     assert settings.compaction_threshold_percent == 80
     assert settings.compaction_keep_recent_messages == 4
+    assert settings.auto_update is True
+    assert settings.self_update_timeout_seconds == 30.0
 
 
 def test_api_key_is_required_for_deepseek(
@@ -127,6 +128,8 @@ def test_load_settings_reads_compaction_overrides(
         "auto_compaction = false\n"
         "compaction_threshold_percent = 70\n"
         "compaction_keep_recent_messages = 6\n"
+        "auto_update = false\n"
+        "self_update_timeout_seconds = 5\n"
     )
 
     settings = load_settings(workspace=workspace, require_api_key=False)
@@ -135,6 +138,8 @@ def test_load_settings_reads_compaction_overrides(
     assert settings.auto_compaction is False
     assert settings.compaction_threshold_percent == 70
     assert settings.compaction_keep_recent_messages == 6
+    assert settings.auto_update is False
+    assert settings.self_update_timeout_seconds == 5.0
 
 
 @pytest.mark.parametrize(
@@ -143,7 +148,6 @@ def test_load_settings_reads_compaction_overrides(
         ("request_timeout_seconds", "0"),
         ("max_retries", "-1"),
         ("max_iterations", '"invalid"'),
-        ("token_budget", "0"),
         ("loop_repetition_limit", "0"),
         ("loop_repetition_limit", "1"),
         ("loop_repetition_limit", '"invalid"'),
@@ -210,7 +214,6 @@ def test_file_config_overrides_limits(
     assert settings.request_timeout_seconds == 15.5
     assert settings.max_retries == 0
     assert settings.max_iterations == 3
-    assert settings.token_budget == 2048
     assert settings.loop_repetition_limit == 4
     assert settings.shell_timeout_seconds == 10
     assert settings.shell_output_limit_bytes == 1024

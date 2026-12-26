@@ -4,7 +4,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from fonck_agent import cli
+import fonck_agent
+from fonck_agent import cli, selfupdate
 
 runner = CliRunner()
 
@@ -314,3 +315,36 @@ def test_models_key_rejects_unknown_provider(
 
     assert result.exit_code != 0
     assert "Unknown provider: unknown-provider" in _error_output(result)
+
+
+@pytest.mark.parametrize("args", [["--version"]])
+def test_version_flag_prints_version_without_creating_a_session_database(
+    args: list[str],
+    data_dir: Path,
+) -> None:
+    result = runner.invoke(cli.app, args)
+
+    assert result.exit_code == 0
+    assert result.output.strip() == f"fonck {fonck_agent.__version__}"
+    assert not (data_dir / "sessions.db").exists()
+
+
+def test_repo_run_never_shells_out_to_uv(
+    config_file: Path,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_llm_config(data_dir)
+    monkeypatch.delenv("FONCK_NO_AUTO_UPDATE", raising=False)
+    calls: list[list[str]] = []
+
+    def forbidden_runner(args, **kwargs):
+        calls.append(list(args))
+        raise AssertionError("uv must not run from a repository checkout")
+
+    monkeypatch.setattr(selfupdate.subprocess, "run", forbidden_runner)
+
+    result = runner.invoke(cli.app, ["models", "show"])
+
+    assert result.exit_code == 0
+    assert calls == []

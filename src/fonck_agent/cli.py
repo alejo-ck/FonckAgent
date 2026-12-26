@@ -1,8 +1,10 @@
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated
 
 import typer
 
+from fonck_agent import __version__
 from fonck_agent.chat import ChatInterface, format_sessions
 from fonck_agent.config import (
     ConfigurationError,
@@ -19,6 +21,7 @@ from fonck_agent.models.base import ModelAdapter
 from fonck_agent.models.deepseek import DeepSeekAdapter
 from fonck_agent.orchestrator import AgentOrchestrator
 from fonck_agent.policy import TrustedRootPolicy
+from fonck_agent.selfupdate import maybe_update
 from fonck_agent.sessions.repository import (
     SessionStorageError,
     SQLiteSessionRepository,
@@ -74,7 +77,6 @@ def build_runtime(settings: Settings, model: ModelAdapter | None = None) -> Runt
         repository=repository,
         shell=shell,
         max_iterations=settings.max_iterations,
-        token_budget=settings.token_budget,
         loop_repetition_limit=settings.loop_repetition_limit,
         context_limit_tokens=settings.context_limit_tokens,
         auto_compaction=settings.auto_compaction,
@@ -165,7 +167,17 @@ def resume_chat(session_id: str) -> None:
 
 
 @app.callback()
-def main(ctx: typer.Context) -> None:
+def main(
+    ctx: typer.Context,
+    version: Annotated[
+        bool,
+        typer.Option("--version", help="Show the installed version and exit.", is_eager=True),
+    ] = False,
+) -> None:
+    if version:
+        typer.echo(f"fonck {__version__}")
+        raise typer.Exit()
+    maybe_update(emit=lambda message: typer.echo(message, err=True))
     if ctx.invoked_subcommand is None:
         start_new_chat()
 

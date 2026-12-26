@@ -15,7 +15,6 @@ from fonck_agent.config import (
     DEFAULT_CONTEXT_LIMIT_TOKENS,
     DEFAULT_LOOP_REPETITION_LIMIT,
     DEFAULT_MAX_ITERATIONS,
-    DEFAULT_TOKEN_BUDGET,
 )
 from fonck_agent.loop_guard import (
     ActionFingerprint,
@@ -70,16 +69,13 @@ class ProgressEvent:
     phase: str
     iteration: int
     max_iterations: int
-    objective_tokens: int
-    token_budget: int
     message: str = ""
+    output: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class ObjectiveProgress:
     iterations: int
-    objective_tokens: int
-    token_budget: int
     context_tokens: int
     context_limit_tokens: int
 
@@ -99,7 +95,6 @@ class AgentOrchestrator:
         repository: SQLiteSessionRepository,
         shell: ShellTool,
         max_iterations: int = DEFAULT_MAX_ITERATIONS,
-        token_budget: int = DEFAULT_TOKEN_BUDGET,
         loop_repetition_limit: int = DEFAULT_LOOP_REPETITION_LIMIT,
         context_limit_tokens: int = DEFAULT_CONTEXT_LIMIT_TOKENS,
         auto_compaction: bool = DEFAULT_AUTO_COMPACTION,
@@ -111,7 +106,6 @@ class AgentOrchestrator:
         self.repository = repository
         self.shell = shell
         self.max_iterations = max_iterations
-        self.token_budget = token_budget
         self.loop_repetition_limit = loop_repetition_limit
         self.context_limit_tokens = context_limit_tokens
         self.auto_compaction = auto_compaction
@@ -161,11 +155,8 @@ class AgentOrchestrator:
             raise OrchestrationError(f"Unknown orchestration state: {session.next_action}")
 
     def objective_progress(self, session: Session) -> ObjectiveProgress:
-        usage_at_start, iterations = self._objective_progress(session)
         return ObjectiveProgress(
-            iterations=iterations,
-            objective_tokens=max(session.usage.total_tokens - usage_at_start, 0),
-            token_budget=self.token_budget,
+            iterations=objective_iterations(session),
             context_tokens=estimate_context_tokens(session),
             context_limit_tokens=self.context_limit_tokens,
         )
@@ -203,24 +194,17 @@ class AgentOrchestrator:
         session.next_action = "model"
         session.objectives.append(objective)
         session.messages.append(ChatMessage(role="user", content=objective))
-        self.repository.append_event(
-            session,
-            "objective",
-            {"content": objective, "usage_at_start": session.usage.total_tokens},
-        )
+        self.repository.append_event(session, "objective", {"content": objective})
 
     def _generate(
         self,
         session: Session,
         progress_handler: ProgressHandler | None,
     ) -> ModelResponse:
-        usage_at_start, iterations = self._objective_progress(session)
+        iterations = objective_iterations(session)
         if iterations >= self.max_iterations:
             self._fail(session, "Maximum model iterations exceeded")
             raise OrchestrationError("Maximum model iterations exceeded")
-        if session.usage.total_tokens - usage_at_start >= self.token_budget:
-            self._fail(session, "Objective token budget exceeded")
-            raise OrchestrationError("Objective token budget exceeded")
         iteration = iterations + 1
         self._sync_system_prompt(session)
         self._maybe_compact(session, iteration, progress_handler)
@@ -359,7 +343,8 @@ class AgentOrchestrator:
             session,
             progress_handler,
             "tool.start",
-            message=f"running shell: {request.command}",
+            message=f"running shell: {_command_preview(request.command)}",
+            output=_command_block(request.command),
         )
         result = self.shell.execute(request, approved=approved)
         session.messages.append(
@@ -377,6 +362,7 @@ class AgentOrchestrator:
             progress_handler,
             "tool.finish",
             message=f"shell finished ({_shell_outcome(result)})",
+            output=_shell_output_lines(result),
         )
         return True
 
@@ -516,32 +502,23 @@ class AgentOrchestrator:
         *,
         iteration: int | None = None,
         message: str = "",
+        output: tuple[str, ...] = (),
     ) -> None:
         if progress_handler is None:
             return
-        usage_at_start, completed = self._objective_progress(session)
+        completed = objective_iterations(session)
         progress_handler(
             ProgressEvent(
                 phase=phase,
                 iteration=iteration if iteration is not None else max(completed, 1),
                 max_iterations=self.max_iterations,
-                objective_tokens=max(session.usage.total_tokens - usage_at_start, 0),
-                token_budget=self.token_budget,
                 message=message,
+                output=output,
             )
         )
 
-    def _objective_progress(self, session: Session) -> tuple[int, int]:
-        objective_sequence, usage_at_start = self._objective_start(session)
-        iterations = sum(
-            event.kind == "model.response"
-            and (event.sequence or 0) > objective_sequence
-            for event in session.events
-        )
-        return usage_at_start, iterations
-
     def _repetitive_loop(self, session: Session) -> LoopDetection | None:
-        objective_sequence, _ = self._objective_start(session)
+        objective_sequence = _objective_sequence(session)
         actions: list[ActionFingerprint] = []
         for event in session.events:
             if event.kind != "model.response" or (event.sequence or 0) <= objective_sequence:
@@ -554,16 +531,25 @@ class AgentOrchestrator:
             repetition_limit=self.loop_repetition_limit,
         )
 
-    def _objective_start(self, session: Session) -> tuple[int, int]:
-        for event in reversed(session.events):
-            if event.kind == "objective":
-                return event.sequence or 0, event.payload.get("usage_at_start", 0)
-        return 0, 0
-
     def _fail(self, session: Session, message: str) -> None:
         session.status = SessionStatus.FAILED
         session.next_action = "failed"
         self.repository.append_event(session, "error", {"message": message})
+
+
+def objective_iterations(session: Session) -> int:
+    sequence = _objective_sequence(session)
+    return sum(
+        event.kind == "model.response" and (event.sequence or 0) > sequence
+        for event in session.events
+    )
+
+
+def _objective_sequence(session: Session) -> int:
+    for event in reversed(session.events):
+        if event.kind == "objective":
+            return event.sequence or 0
+    return 0
 
 
 def _next_pending_tool(session: Session) -> ToolCall | None:
@@ -589,6 +575,62 @@ def _compaction_payload(result: CompactionResult) -> dict[str, object]:
 def _shell_outcome(result: ShellResult) -> str:
     status = f"exit {result.exit_code}" if result.exit_code is not None else result.status
     return f"{status}, {result.duration_seconds:.2f}s"
+
+
+def _command_preview(command: str) -> str:
+    """One-line opener for a command, so a heredoc cannot flood the transcript.
+
+    The whole command rides along as the progress event output, which the
+    console writes as a collapsible block; the transcript row only needs the
+    first line to say what is running.
+    """
+    lines = command.splitlines()
+    head = next((line.strip() for line in lines if line.strip()), "")
+    if len(lines) < 2:
+        return head
+    return f"{head} …"
+
+
+def _command_block(command: str) -> tuple[str, ...]:
+    """Rows of the command's collapsible block, empty for a one-line command.
+
+    A command that fits in one row is already described by its progress row, so
+    it gets no block. A command that spans lines — a heredoc, chained steps —
+    is written as one collapsed header instead of flooding the transcript, and
+    the whole command is the body ``Ctrl+O`` opens.
+    """
+    lines = command.splitlines()
+    if len(lines) < 2:
+        return ()
+    return tuple(lines)
+
+
+def _shell_output_lines(result: ShellResult) -> tuple[str, ...]:
+    """Collect the console-friendly output lines of a finished shell command."""
+    lines: list[str] = []
+    if result.timed_out:
+        lines.append(f"timed out after {result.duration_seconds:.2f}s")
+    if result.error:
+        lines.append(f"error: {result.error}")
+    lines.extend(_output_stream_lines(result.stdout, result.stdout_truncated))
+    lines.extend(_output_stream_lines(result.stderr, result.stderr_truncated, prefix="! "))
+    if not lines:
+        lines.append("(no output)")
+    return tuple(lines)
+
+
+def _output_stream_lines(
+    text: str,
+    truncated: bool,
+    *,
+    prefix: str = "",
+) -> list[str]:
+    lines = [f"{prefix}{line}" if line else line for line in text.splitlines()]
+    if not lines:
+        return []
+    if truncated:
+        lines.append(f"{prefix}… output truncated")
+    return lines
 
 
 def _add_usage(current: TokenUsage, new: TokenUsage) -> TokenUsage:

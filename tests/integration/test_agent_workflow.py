@@ -2,6 +2,7 @@ import shlex
 import sys
 from pathlib import Path
 
+import fonck_agent
 from fonck_agent.chat import SKILL_EXECUTION_PROMPT, ChatInterface, scripted_input
 from fonck_agent.compaction import SUMMARY_PREFIX
 from fonck_agent.models.base import ModelResponse, TokenUsage, ToolCall
@@ -189,14 +190,20 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
     assert "[iter 1/1000] compacting context…" in rendered
     assert "context compacted (1 messages summarized)" in rendered
     assert any(
-        line.startswith(f"session {session.id} | deepseek-api/deepseek-flash |")
+        line.startswith(
+            f"session {session.id} | fonck {fonck_agent.__version__} "
+            "| deepseek-api/deepseek-flash |"
+        )
         for line in output
     )
     assert chat.session is not None
     new_id = chat.session.id
     assert new_id != session.id
     assert any(
-        line.startswith(f"session {new_id} | deepseek-api/deepseek-flash |")
+        line.startswith(
+            f"session {new_id} | fonck {fonck_agent.__version__} "
+            "| deepseek-api/deepseek-flash |"
+        )
         for line in output
     )
     assert rendered.count(f"Resume with: fonck resume {new_id}") == 1
