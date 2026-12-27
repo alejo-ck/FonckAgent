@@ -14,7 +14,7 @@ from typing import Literal, Protocol, TextIO
 
 from fonck_agent.commands import Command
 from fonck_agent.completion import CommandCompletion
-from fonck_agent.tools.shell import ShellRequest
+from fonck_agent.tools.base import ApprovalRequest
 from fonck_agent.ui import (
     ANSI_RESET,
     FINAL_RESPONSE_ANSI,
@@ -370,7 +370,7 @@ class InteractiveConsole(Protocol):
 
     def set_queued(self, count: int) -> None: ...
 
-    def approve(self, request: ShellRequest) -> bool: ...
+    def approve(self, request: ApprovalRequest) -> bool: ...
 
     def print(self, message: str) -> None: ...
 
@@ -417,7 +417,7 @@ class _TranscriptEntry:
 
 @dataclass
 class _PendingApproval:
-    request: ShellRequest
+    request: ApprovalRequest
     event: threading.Event
     answer: bool = False
 
@@ -526,7 +526,7 @@ class TerminalConsole:
             self._queued = count
             self._needs_redraw = True
 
-    def approve(self, request: ShellRequest) -> bool:
+    def approve(self, request: ApprovalRequest) -> bool:
         pending = _PendingApproval(request=request, event=threading.Event())
         with self._lock:
             if self._closed:
@@ -737,10 +737,8 @@ class TerminalConsole:
         self._completion.clear()
         self._approval = pending
         request = pending.request
-        self._write_lines(
-            f"Command: {request.command}\n"
-            f"Working directory: {request.working_directory}"
-        )
+        lines = [request.title, *(f"{label}: {value}" for label, value in request.details)]
+        self._write_lines("\n".join(lines))
         self._needs_redraw = True
 
     def _resolve_approval(self, answer: bool) -> None:

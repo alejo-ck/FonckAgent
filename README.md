@@ -176,6 +176,7 @@ In-chat commands:
 | `/resume SESSION_ID` | Switch to and resume a saved session |
 | `/models select PROVIDER MODEL` | Set the active LLM provider and model |
 | `/skills` | List discovered skills |
+| `/tools` | List the tools the agent can call |
 | `/load-skill` | Open an interactive selector and immediately start applying the chosen skill, whose instructions then become binding |
 | `/compact` | Compact conversation context now |
 | `/clear` | Start a new session in the same workspace (the old session stays resumable) |
@@ -315,6 +316,85 @@ A successful `/load-skill` does not stop at loading: it immediately submits an o
 - Prompts you typed while a previous objective was running are replayed after it, in order.
 - Skills are instructions only; no skill code is executed.
 
+## Tools
+
+Every capability the model can call is a tool registered in one registry: the built-ins (`shell` and
+`load_skill`, registered first at start-up) plus any tool you drop into `<data_dir>/tools/` (default
+`~/.fonck/tools/`). The built-ins are registered into that same registry like any other tool, so
+nothing downstream can tell them apart. The orchestrator dispatches through the registry, so adding a
+tool never means editing the core loop.
+
+List what is registered, from the shell or from inside a chat:
+
+| Command | Behavior |
+|---|---|
+| `fonck tools` | Print the registered tools (name, source, description) |
+| `/tools` | Print the same list inside the chat |
+
+Both print the registry itself, so the list you read is exactly the list the model sees. There is no
+per-tool on/off switch: a tool that is registered is callable. Keep the set of tools — the built-ins the
+project registers and anything you add to `~/.fonck/tools/` — narrow and generally useful, and remove a
+tool by removing the module that registers it.
+
+### Writing a tool
+
+A tool is one Python module in `~/.fonck/tools/` that calls `register(registry)`. The module gets a
+registry object whose only job is to accept your tools; raise or return nothing and the tool is
+registered under `user:<filename>`.
+
+```python
+# ~/.fonck/tools/echo_tool.py
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from fonck_agent.models.base import ToolCall, ToolDefinition
+from fonck_agent.tools.base import ToolContext, ToolOutcome
+
+
+@dataclass(frozen=True)
+class EchoTool:
+    definition = ToolDefinition(
+        name="echo",
+        description="Echo the provided text back to the model.",
+        parameters={
+            "type": "object",
+            "properties": {"text": {"type": "string", "minLength": 1}},
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    )
+
+    def execute(self, call: ToolCall, context: ToolContext) -> ToolOutcome:
+        return ToolOutcome(content=f"echo: {call.arguments['text']}", message="echo done")
+
+
+def register(registry) -> None:
+    registry.register(EchoTool())
+```
+
+The contract:
+
+- `definition` is a `ToolDefinition` (name, description, JSON-schema `parameters`).
+- `execute(call, context)` returns a `ToolOutcome` carrying the `content` handed back to the model, the
+  progress `message`, optional collapsible `output` rows, audit `events`, and an optional
+  `approval` request.
+- Arguments are validated against your `parameters` schema before `execute` runs. Supported keywords:
+  `type` (`object`, `string`, `integer`, `number`, `boolean`, `array`), `properties`, `required`,
+  `additionalProperties`, `enum`, `items`, and `minLength`. A violation is reported to the model as a
+  JSON error object, never as an orchestrator failure.
+- A tool that asks for approval must have no side effects before the answer: it returns a
+  `ToolOutcome` with an `ApprovalRequest` (title plus `label`/`value` detail lines), and `execute` is
+  called again with `context.approved` set to the decision. The pause survives a restart, like the
+  built-in shell approval.
+- Tools must not import the orchestrator; `context` carries the session, the workspace, the approval
+  decision, and the progress reporter, and nothing else.
+
+Discovery tolerates mistakes: a module that fails to import, has no callable `register`, or registers a
+name that is already taken is skipped with a warning on stderr, and `fonck` starts normally.
+
+Tools are local modules only — distribution through installed Python entry points is not available yet.
+
 ## Context compaction
 
 Long conversations are compacted automatically before the context approaches the configured limit. Configure it in `~/.fonck/config.toml`:
@@ -429,6 +509,9 @@ The live tests use the configured model and temporary trusted workspaces. The de
 
 ## M1 limitations
 
-M1 supports one configured provider and the shell tool. Multi-provider support, Playwright browser automation, Knowledge Memory, autonomous scheduling, stock trading, evaluation workflows, domain extension kits, Windows support, and stronger OS-level sandboxing are deferred to later work.
+M1 supports one configured provider and the shell tool. Everything the model can call now goes
+through the tool registry described in [Tools](#tools) — the built-ins (`shell`, `load_skill`) and
+any local module in `~/.fonck/tools/` — but tools still reach the machine only through the shell and
+the approval model above; there is no sandboxing yet. Multi-provider support, Playwright browser automation, Knowledge Memory, autonomous scheduling, stock trading, evaluation workflows, domain extension kits, Windows support, and stronger OS-level sandboxing are deferred to later work.
 
 Platform support today: macOS is the supported platform and the only one the CLI installer accepts. Linux is unverified (a checkout run with `uv run fonck` may work, but nothing is tested or guaranteed there). Windows is not available yet — it is tracked as milestone M6. Running from a checkout with `uv run fonck` remains the supported development workflow on macOS.

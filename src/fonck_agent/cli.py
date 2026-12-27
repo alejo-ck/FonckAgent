@@ -27,7 +27,10 @@ from fonck_agent.sessions.repository import (
     SQLiteSessionRepository,
 )
 from fonck_agent.skills import SkillRegistry
-from fonck_agent.tools.shell import ShellTool
+from fonck_agent.tools.discovery import discover_tools
+from fonck_agent.tools.registry import ToolRegistry, format_tools
+from fonck_agent.tools.shell import ShellTool, ShellToolAdapter
+from fonck_agent.tools.skills import SkillToolAdapter
 from fonck_agent.ui import create_presenter
 
 app = typer.Typer(
@@ -54,6 +57,30 @@ def build_skill_registry(settings: Settings) -> SkillRegistry:
     return SkillRegistry([settings.data_dir / "skills"])
 
 
+def build_shell_tool(settings: Settings) -> ShellTool:
+    return ShellTool(
+        TrustedRootPolicy(settings.trusted_roots),
+        timeout_seconds=settings.shell_timeout_seconds,
+        output_limit_bytes=settings.shell_output_limit_bytes,
+    )
+
+
+def build_tools(
+    settings: Settings,
+    shell: ShellTool | None = None,
+    skills: SkillRegistry | None = None,
+) -> ToolRegistry:
+    """Built-in tools plus whatever lives in <data_dir>/tools."""
+    registry = ToolRegistry()
+    shell_tool = shell if shell is not None else build_shell_tool(settings)
+    skill_registry = skills if skills is not None else build_skill_registry(settings)
+    registry.register(ShellToolAdapter(shell_tool))
+    registry.register(SkillToolAdapter(skill_registry))
+    for warning in discover_tools(settings.tools_dir, registry):
+        typer.echo(warning, err=True)
+    return registry
+
+
 def build_runtime(settings: Settings, model: ModelAdapter | None = None) -> Runtime:
     if model is None:
         if not settings.api_key:
@@ -66,16 +93,12 @@ def build_runtime(settings: Settings, model: ModelAdapter | None = None) -> Runt
             max_retries=settings.max_retries,
         )
     repository = SQLiteSessionRepository(settings.database_path)
-    shell = ShellTool(
-        TrustedRootPolicy(settings.trusted_roots),
-        timeout_seconds=settings.shell_timeout_seconds,
-        output_limit_bytes=settings.shell_output_limit_bytes,
-    )
     skills = build_skill_registry(settings)
+    tools = build_tools(settings, skills=skills)
     orchestrator = AgentOrchestrator(
         model=model,
         repository=repository,
-        shell=shell,
+        tools=tools,
         max_iterations=settings.max_iterations,
         loop_repetition_limit=settings.loop_repetition_limit,
         context_limit_tokens=settings.context_limit_tokens,
@@ -102,30 +125,6 @@ def _load_config_file(*, allow_missing: bool = False) -> tuple[LLMConfig, Path]:
     if allow_missing and not llm_config_file.is_file():
         return LLMConfig(), llm_config_file
     return load_llm_config(llm_config_file), llm_config_file
-
-
-def select_model(provider: str, model: str) -> None:
-    try:
-        llm_config, llm_config_file = _load_config_file()
-        if provider not in llm_config.providers:
-            raise ConfigurationError(f"Unknown provider: {provider}")
-        provider_config = llm_config.providers[provider]
-        if provider_config.models and model not in provider_config.models:
-            raise ConfigurationError(
-                f"Model {model!r} is not configured for provider {provider!r}. "
-                f"Configured models: {', '.join(provider_config.models) or 'none'}"
-            )
-        llm_config = LLMConfig(
-            providers=llm_config.providers,
-            default_provider=llm_config.default_provider,
-            default_model=llm_config.default_model,
-            active_provider=provider,
-            active_model=model,
-        )
-        save_llm_config(llm_config, llm_config_file)
-        typer.echo(f"Active model set to {provider}/{model}")
-    except (ConfigurationError, OSError) as exc:
-        raise _cli_error(str(exc)) from exc
 
 
 def _chat_interface(runtime: Runtime) -> ChatInterface:
@@ -194,10 +193,40 @@ def resume_command(session_id: str) -> None:
     resume_chat(session_id)
 
 
+@app.command("tools")
+def tools_command() -> None:
+    """List the tools the agent can call."""
+    try:
+        settings = load_settings(require_api_key=False)
+        typer.echo("\n".join(format_tools(build_tools(settings))))
+    except (ConfigurationError, SessionStorageError) as exc:
+        raise _cli_error(str(exc)) from exc
+
+
 @models_app.command("select")
 def models_select(provider: str, model: str) -> None:
     """Select the active LLM provider and model."""
-    select_model(provider, model)
+    try:
+        llm_config, llm_config_file = _load_config_file()
+        if provider not in llm_config.providers:
+            raise ConfigurationError(f"Unknown provider: {provider}")
+        provider_config = llm_config.providers[provider]
+        if provider_config.models and model not in provider_config.models:
+            raise ConfigurationError(
+                f"Model {model!r} is not configured for provider {provider!r}. "
+                f"Configured models: {', '.join(provider_config.models) or 'none'}"
+            )
+        llm_config = LLMConfig(
+            providers=llm_config.providers,
+            default_provider=llm_config.default_provider,
+            default_model=llm_config.default_model,
+            active_provider=provider,
+            active_model=model,
+        )
+        save_llm_config(llm_config, llm_config_file)
+        typer.echo(f"Active model set to {provider}/{model}")
+    except (ConfigurationError, OSError) as exc:
+        raise _cli_error(str(exc)) from exc
 
 
 @models_app.command("list")

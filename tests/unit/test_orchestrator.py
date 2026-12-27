@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
+from support import shell_tools
 
 from fonck_agent.compaction import COMPACTION_PROMPT, SUMMARY_PREFIX
 from fonck_agent.models.base import (
@@ -10,6 +11,7 @@ from fonck_agent.models.base import (
     ModelResponse,
     TokenUsage,
     ToolCall,
+    ToolDefinition,
 )
 from fonck_agent.models.fake import FakeModelAdapter
 from fonck_agent.orchestrator import (
@@ -17,13 +19,12 @@ from fonck_agent.orchestrator import (
     AgentOrchestrator,
     OrchestrationError,
     ProgressEvent,
-    _shell_output_lines,
 )
-from fonck_agent.policy import TrustedRootPolicy
 from fonck_agent.sessions.models import SessionStatus
 from fonck_agent.sessions.repository import SQLiteSessionRepository
 from fonck_agent.skills import SkillRegistry
-from fonck_agent.tools.shell import ShellResult, ShellTool
+from fonck_agent.tools.base import ApprovalRequest, ToolContext, ToolOutcome
+from fonck_agent.tools.registry import ToolRegistry
 
 
 def _skill_registry(root: Path, *, name: str = "demo") -> SkillRegistry:
@@ -47,12 +48,15 @@ def _orchestrator(
     repository: SQLiteSessionRepository,
     trusted_root: Path,
     responses: list[ModelResponse],
+    *,
+    skills: SkillRegistry | None = None,
     **kwargs: object,
 ) -> AgentOrchestrator:
     return AgentOrchestrator(
         model=FakeModelAdapter(responses),
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((trusted_root,))),
+        tools=shell_tools(trusted_root, skills=skills),
+        skills=skills,
         **kwargs,
     )
 
@@ -479,41 +483,6 @@ def test_multiline_command_keeps_the_progress_row_on_one_line(
     )
 
 
-def test_shell_output_lines_report_failures_truncation_and_stderr() -> None:
-    result = ShellResult(
-        command="ls",
-        working_directory=Path("."),
-        status="failed",
-        approval="auto",
-        stdout="out\n",
-        stderr="warning\n",
-        stdout_truncated=True,
-        timed_out=True,
-        duration_seconds=2.5,
-        error="boom",
-    )
-
-    assert _shell_output_lines(result) == (
-        "timed out after 2.50s",
-        "error: boom",
-        "out",
-        "… output truncated",
-        "! warning",
-    )
-
-
-def test_shell_output_lines_note_when_a_command_prints_nothing() -> None:
-    result = ShellResult(
-        command="true",
-        working_directory=Path("."),
-        status="completed",
-        approval="auto",
-        exit_code=0,
-    )
-
-    assert _shell_output_lines(result) == ("(no output)",)
-
-
 @pytest.mark.parametrize("outcome", ["completed", "failed", "paused"])
 def test_objective_progress_matches_persisted_events(
     outcome: str,
@@ -589,7 +558,7 @@ def test_provider_error_marks_session_failed(data_dir: Path, workspace: Path) ->
     orchestrator = AgentOrchestrator(
         model=BrokenAdapter(),
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        tools=shell_tools(workspace),
     )
 
     with pytest.raises(OrchestrationError, match="Provider unavailable"):
@@ -620,7 +589,7 @@ def test_load_skill_tool_returns_body_directory_and_records_event(
     orchestrator = AgentOrchestrator(
         model=adapter,
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        tools=shell_tools(workspace, skills=registry),
         skills=registry,
     )
 
@@ -790,7 +759,7 @@ def test_system_prompt_lists_skills_only_when_available(
     orchestrator = AgentOrchestrator(
         model=adapter,
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        tools=shell_tools(workspace, skills=skills),
         skills=skills,
     )
 
@@ -829,7 +798,7 @@ def test_active_skill_block_is_used_for_every_objective_with_one_system_message(
     orchestrator = AgentOrchestrator(
         model=adapter,
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        tools=shell_tools(workspace, skills=_skill_registry(workspace / "skills")),
         skills=_skill_registry(workspace / "skills"),
     )
 
@@ -859,7 +828,7 @@ def test_skill_loaded_between_objectives_rewrites_the_system_message_in_place(
     orchestrator = AgentOrchestrator(
         model=adapter,
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        tools=shell_tools(workspace, skills=_skill_registry(workspace / "skills")),
         skills=_skill_registry(workspace / "skills"),
     )
 
@@ -911,7 +880,7 @@ def test_active_skill_block_survives_auto_compaction(
     orchestrator = AgentOrchestrator(
         model=adapter,
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        tools=shell_tools(workspace, skills=_skill_registry(workspace / "skills")),
         skills=_skill_registry(workspace / "skills"),
         context_limit_tokens=100,
         compaction_threshold_percent=50,
@@ -952,7 +921,7 @@ def test_system_message_is_reused_when_the_active_skill_did_not_change(
     orchestrator = AgentOrchestrator(
         model=adapter,
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        tools=shell_tools(workspace, skills=_skill_registry(workspace / "skills")),
         skills=_skill_registry(workspace / "skills"),
     )
 
@@ -1030,7 +999,7 @@ def test_auto_compaction_runs_before_next_model_request_and_resumes(
     orchestrator = AgentOrchestrator(
         model=adapter,
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        tools=shell_tools(workspace),
         context_limit_tokens=200,
         compaction_threshold_percent=50,
         compaction_keep_recent_messages=2,
@@ -1075,7 +1044,7 @@ def test_auto_compaction_runs_before_next_model_request_and_resumes(
     resumed = AgentOrchestrator(
         model=FakeModelAdapter([ModelResponse(content="Resumed")]),
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        tools=shell_tools(workspace),
         context_limit_tokens=200,
         compaction_threshold_percent=50,
         compaction_keep_recent_messages=2,
@@ -1114,7 +1083,7 @@ def test_compaction_failure_fails_objective_and_persists_error(
     orchestrator = AgentOrchestrator(
         model=FailingAdapter(),
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        tools=shell_tools(workspace),
         context_limit_tokens=100,
         compaction_threshold_percent=50,
         compaction_keep_recent_messages=2,
@@ -1266,3 +1235,147 @@ def test_orchestrator_has_no_concrete_provider_dependency() -> None:
 
     assert not hasattr(module, "DeepSeekAdapter")
     assert ChatMessage(role="user", content="provider neutral").role == "user"
+
+
+class _EchoTool:
+    """A tool that exists only in the registry: the orchestrator knows nothing of it."""
+
+    def __init__(self, *, requires_approval: bool = False) -> None:
+        self._definition = ToolDefinition(
+            name="echo",
+            description="Echo a message back to the model.",
+            parameters={
+                "type": "object",
+                "properties": {"message": {"type": "string", "minLength": 1}},
+                "required": ["message"],
+                "additionalProperties": False,
+            },
+        )
+        self.requires_approval = requires_approval
+        self.executions: list[dict[str, object]] = []
+
+    @property
+    def definition(self) -> ToolDefinition:
+        return self._definition
+
+    def execute(self, call: ToolCall, context: ToolContext) -> ToolOutcome:
+        if self.requires_approval and context.approved is None:
+            return ToolOutcome(
+                content="",
+                approval=ApprovalRequest(
+                    tool="echo",
+                    title="Echo approval",
+                    details=(("Message", str(call.arguments["message"])),),
+                ),
+            )
+        self.executions.append(dict(call.arguments))
+        return ToolOutcome(
+            content=json.dumps({"echo": call.arguments["message"]}),
+            message="echo finished",
+        )
+
+
+def _registry_with(*tools: object) -> ToolRegistry:
+    registry = ToolRegistry()
+    for tool in tools:
+        registry.register(tool)
+    return registry
+
+
+def _echo_response(call_id: str, arguments: dict[str, object]) -> ModelResponse:
+    return ModelResponse(
+        tool_calls=(ToolCall(id=call_id, name="echo", arguments=arguments),)
+    )
+
+
+def test_a_tool_registered_only_in_the_registry_is_dispatched(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    echo = _EchoTool()
+    model = FakeModelAdapter(
+        [_echo_response("call-1", {"message": "hello"}), ModelResponse(content="Done")]
+    )
+    orchestrator = AgentOrchestrator(
+        model=model,
+        repository=repository,
+        tools=_registry_with(echo),
+    )
+
+    result = orchestrator.run(session, "Echo something")
+
+    assert result.status is SessionStatus.COMPLETED
+    assert echo.executions == [{"message": "hello"}]
+    tool_message = next(message for message in result.messages if message.role == "tool")
+    assert json.loads(tool_message.content) == {"echo": "hello"}
+    assert [definition.name for definition in model.requests[0][1]] == ["echo"]
+
+
+def test_argument_validation_failures_go_back_to_the_model(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    echo = _EchoTool()
+    model = FakeModelAdapter(
+        [
+            _echo_response("call-1", {"message": ""}),
+            _echo_response("call-2", {"message": "fixed"}),
+            ModelResponse(content="Recovered"),
+        ]
+    )
+    orchestrator = AgentOrchestrator(
+        model=model,
+        repository=repository,
+        tools=_registry_with(echo),
+    )
+
+    result = orchestrator.run(session, "Echo something")
+
+    assert result.status is SessionStatus.COMPLETED
+    tool_messages = [message for message in result.messages if message.role == "tool"]
+    assert json.loads(tool_messages[0].content) == {
+        "error": "message must be at least 1 characters long"
+    }
+    assert json.loads(tool_messages[1].content) == {"echo": "fixed"}
+    assert echo.executions == [{"message": "fixed"}]
+
+
+def test_a_generic_tool_approval_pause_resumes_with_the_stored_decision(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    echo = _EchoTool(requires_approval=True)
+    first = AgentOrchestrator(
+        model=FakeModelAdapter([_echo_response("call-1", {"message": "gated"})]),
+        repository=repository,
+        tools=_registry_with(echo),
+    )
+
+    paused = first.run(session, "Echo with approval")
+
+    assert paused.next_action == "approval:call-1"
+    assert echo.executions == []
+    restored = repository.get_session(session.id)
+    second = AgentOrchestrator(
+        model=FakeModelAdapter([ModelResponse(content="Approved and echoed")]),
+        repository=repository,
+        tools=_registry_with(echo),
+    )
+    requests: list[ApprovalRequest] = []
+
+    def approve(request: ApprovalRequest) -> bool:
+        requests.append(request)
+        return True
+
+    resumed = second.run(restored, approval_handler=approve)
+
+    assert resumed.status is SessionStatus.COMPLETED
+    assert [request.title for request in requests] == ["Echo approval"]
+    assert echo.executions == [{"message": "gated"}]
+    assert len([message for message in resumed.messages if message.role == "tool"]) == 1

@@ -348,3 +348,82 @@ def test_repo_run_never_shells_out_to_uv(
 
     assert result.exit_code == 0
     assert calls == []
+
+
+def test_build_tools_registers_built_ins_before_user_tools(
+    data_dir: Path,
+    config_file: Path,
+    workspace: Path,
+) -> None:
+    _write_llm_config(data_dir)
+    tools_dir = data_dir / "tools"
+    tools_dir.mkdir(parents=True)
+    (tools_dir / "aaa.py").write_text(
+        (
+            "from fonck_agent.models.base import ToolDefinition\n"
+            "from fonck_agent.tools.base import ToolOutcome\n"
+            "\n"
+            "class AaaTool:\n"
+            "    definition = ToolDefinition(\n"
+            "        name='aaa',\n"
+            "        description='First user tool by filename.',\n"
+            "        parameters={'type': 'object', 'properties': {}},\n"
+            "    )\n"
+            "\n"
+            "    def execute(self, call, context):\n"
+            "        return ToolOutcome(content='')\n"
+            "\n"
+            "def register(registry):\n"
+            "    registry.register(AaaTool())\n"
+        ),
+        encoding="utf-8",
+    )
+    settings = cli.load_settings(workspace=workspace, require_api_key=False)
+
+    registry = cli.build_tools(settings)
+
+    assert registry.names() == ("shell", "load_skill", "aaa")
+    assert registry.sources() == {
+        "shell": "built-in",
+        "load_skill": "built-in",
+        "aaa": "user:aaa.py",
+    }
+
+
+def test_tools_command_lists_built_in_and_user_tools(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    _write_llm_config(data_dir)
+    tools_dir = data_dir / "tools"
+    tools_dir.mkdir(parents=True)
+    (tools_dir / "echo.py").write_text(
+        (
+            "from fonck_agent.models.base import ToolDefinition\n"
+            "from fonck_agent.tools.base import ToolOutcome\n"
+            "\n"
+            "class EchoTool:\n"
+            "    definition = ToolDefinition(\n"
+            "        name='echo',\n"
+            "        description='Echo a message.',\n"
+            "        parameters={'type': 'object', 'properties': {}},\n"
+            "    )\n"
+            "\n"
+            "    def execute(self, call, context):\n"
+            "        return ToolOutcome(content='')\n"
+            "\n"
+            "def register(registry):\n"
+            "    registry.register(EchoTool())\n"
+        ),
+        encoding="utf-8",
+    )
+    (tools_dir / "broken.py").write_text("raise RuntimeError('bad tool')\n", encoding="utf-8")
+    result = runner.invoke(cli.app, ["tools"])
+
+    assert result.exit_code == 0
+    lines = result.output.splitlines()
+    assert "Skipping user tool" in result.output
+    assert any(line.startswith("shell") and "built-in" in line for line in lines)
+    assert any(line.startswith("load_skill") and "built-in" in line for line in lines)
+    assert any(line.startswith("echo") and "user:echo.py" in line for line in lines)
+    assert not any("(disabled)" in line for line in lines)

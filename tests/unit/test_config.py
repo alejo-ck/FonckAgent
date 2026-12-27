@@ -356,3 +356,5 @@ def test_save_llm_api_key_rejects_empty_key(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigurationError, match="API key"):
         save_llm_api_key(llm_keys_file, "deepseek-api", "  ")
+
+

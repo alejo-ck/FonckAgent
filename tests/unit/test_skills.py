@@ -1,8 +1,13 @@
+import json
 from pathlib import Path
 
 import pytest
 
+from fonck_agent.models.base import ToolCall
+from fonck_agent.sessions.models import Session
 from fonck_agent.skills import SkillError, SkillNotFoundError, SkillRegistry
+from fonck_agent.tools.base import ToolContext
+from fonck_agent.tools.skills import SkillToolAdapter
 
 
 def _write_skill(root: Path, name: str, content: str, *, dir_name: str | None = None) -> Path:
@@ -135,3 +140,71 @@ def test_get_rejects_malformed_skill_name_in_front_matter(tmp_path: Path) -> Non
 
     with pytest.raises(SkillError, match="Invalid skill name"):
         SkillRegistry([root]).get("broken")
+
+def _adapter_context(workspace: Path, phases: list[str]) -> ToolContext:
+    return ToolContext(
+        session=Session.new(workspace),
+        workspace=workspace,
+        emit=lambda event: phases.append(event.phase),
+    )
+
+
+def test_adapter_loads_a_skill_and_records_the_loaded_event(
+    workspace: Path,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "skills"
+    directory = _write_skill(
+        root,
+        "demo",
+        "---\nname: demo\ndescription: Demo skill\n---\nUse the demo workflow.\n",
+    )
+    phases: list[str] = []
+    call = ToolCall(id="call-7", name="load_skill", arguments={"name": "demo"})
+
+    outcome = SkillToolAdapter(SkillRegistry([root])).execute(
+        call, _adapter_context(workspace, phases)
+    )
+
+    payload = json.loads(outcome.content)
+    assert payload["name"] == "demo"
+    assert payload["directory"] == str(directory)
+    assert payload["body"].strip() == "Use the demo workflow."
+    assert payload["instructions"].startswith("This skill is now the active skill")
+    assert outcome.message == "skill loaded: demo"
+    assert phases == ["tool.start"]
+    assert [event.kind for event in outcome.events] == ["skill.loaded"]
+    assert outcome.events[0].payload == {
+        "name": "demo",
+        "path": str(directory / "SKILL.md"),
+        "tool_call_id": "call-7",
+    }
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected_error"),
+    [
+        ({"name": "missing"}, "Skill not found: missing"),
+        ({"name": "   "}, "load_skill requires a non-empty skill name"),
+    ],
+)
+def test_adapter_reports_failures_as_model_content_without_an_event(
+    workspace: Path,
+    tmp_path: Path,
+    arguments: dict[str, str],
+    expected_error: str,
+) -> None:
+    root = tmp_path / "skills"
+    _write_skill(
+        root, "demo", "---\nname: demo\ndescription: Demo skill\n---\nBody.\n"
+    )
+    phases: list[str] = []
+    call = ToolCall(id="call-8", name="load_skill", arguments=arguments)
+
+    outcome = SkillToolAdapter(SkillRegistry([root])).execute(
+        call, _adapter_context(workspace, phases)
+    )
+
+    assert json.loads(outcome.content) == {"error": expected_error}
+    assert outcome.message == "skill load failed"
+    assert outcome.events == ()

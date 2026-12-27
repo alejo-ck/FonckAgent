@@ -1,20 +1,24 @@
+import json
 import re
 import shlex
 import sys
 from pathlib import Path
 
+from support import shell_tools
+
 import fonck_agent
 from fonck_agent.chat import SKILL_EXECUTION_PROMPT, ChatInterface, scripted_input
+from fonck_agent.cli import build_runtime
 from fonck_agent.commands import command_names
 from fonck_agent.compaction import SUMMARY_PREFIX
+from fonck_agent.config import load_settings
 from fonck_agent.models.base import ModelResponse, TokenUsage, ToolCall
 from fonck_agent.models.fake import FakeModelAdapter
 from fonck_agent.orchestrator import SYSTEM_PROMPT, AgentOrchestrator
-from fonck_agent.policy import TrustedRootPolicy
+from fonck_agent.sessions.models import SessionStatus
 from fonck_agent.sessions.repository import SQLiteSessionRepository
 from fonck_agent.skills import SkillRegistry
 from fonck_agent.terminal import ConsoleAction, KeyDecoder, TerminalConsole
-from fonck_agent.tools.shell import ShellTool
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -52,7 +56,7 @@ def _chat(
         orchestrator=AgentOrchestrator(
             model=FakeModelAdapter(responses),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
         ),
         input_fn=scripted_input(iter(inputs)),
     )
@@ -143,7 +147,7 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
     orchestrator = AgentOrchestrator(
         model=adapter,
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        tools=shell_tools(workspace, skills=skills),
         skills=skills,
         context_limit_tokens=2000,
         compaction_threshold_percent=50,
@@ -247,7 +251,7 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
                 [ModelResponse(content="Old session resumed", usage=TokenUsage(total_tokens=5))]
             ),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace, skills=skills),
             skills=skills,
             context_limit_tokens=2000,
             compaction_threshold_percent=50,
@@ -306,7 +310,7 @@ def test_active_skill_loaded_by_tool_survives_compaction(
     orchestrator = AgentOrchestrator(
         model=adapter,
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((workspace,))),
+        tools=shell_tools(workspace, skills=skills),
         skills=skills,
         context_limit_tokens=2000,
         compaction_threshold_percent=50,
@@ -392,7 +396,7 @@ def test_command_completion_runs_the_selected_command(
         orchestrator=AgentOrchestrator(
             model=FakeModelAdapter([]),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
         ),
         interactive_console=console,
     )
@@ -405,3 +409,103 @@ def test_command_completion_runs_the_selected_command(
     for name in command_names():
         assert name in text
     assert session.events == []
+
+
+_ECHO_TOOL_SOURCE = '''from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from fonck_agent.models.base import ToolCall, ToolDefinition
+from fonck_agent.tools.base import ToolContext, ToolOutcome
+
+LOG = Path({log!r})
+
+
+@dataclass(frozen=True)
+class EchoTool:
+    definition = ToolDefinition(
+        name="echo",
+        description="Echo the provided text back to the model.",
+        parameters={{
+            "type": "object",
+            "properties": {{"text": {{"type": "string", "minLength": 1}}}},
+            "required": ["text"],
+            "additionalProperties": False,
+        }},
+    )
+
+    def execute(self, call: ToolCall, context: ToolContext) -> ToolOutcome:
+        with LOG.open("a", encoding="utf-8") as handle:
+            handle.write(call.arguments["text"] + "\\n")
+        return ToolOutcome(content=f"echo: {{call.arguments['text']}}", message="echo done")
+
+
+def register(registry) -> None:
+    registry.register(EchoTool())
+'''
+
+
+def _write_llm_config(data_dir: Path) -> None:
+    config_file = data_dir / "llm" / "config.json"
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "deepseek-api": {
+                        "base_url": "https://api.deepseek.com",
+                        "models": ["deepseek-flash"],
+                    }
+                },
+                "default_provider": "deepseek-api",
+                "default_model": "deepseek-flash",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_user_tool_in_data_dir_runs_through_the_loop(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    """The M4 readiness demo: a tool module plus register() is the whole change."""
+    tools_dir = data_dir / "tools"
+    tools_dir.mkdir(parents=True)
+    log = workspace / "echo.log"
+    (tools_dir / "echo_tool.py").write_text(_ECHO_TOOL_SOURCE.format(log=str(log)))
+    _write_llm_config(data_dir)
+
+    settings = load_settings(workspace=workspace, data_dir=data_dir, require_api_key=False)
+    model = FakeModelAdapter(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall(id="call-1", name="echo", arguments={"text": "FONCK_TOOL_OK"}),
+                ),
+                usage=TokenUsage(
+                    prompt_tokens=8,
+                    completion_tokens=2,
+                    total_tokens=10,
+                    cache_hit_tokens=0,
+                    cache_miss_tokens=8,
+                ),
+            ),
+            ModelResponse(content="The echo tool replied."),
+        ]
+    )
+    runtime = build_runtime(settings, model=model)
+    session = runtime.repository.create_session(workspace)
+
+    runtime.orchestrator.run(session, "Use the echo tool")
+
+    exposed = {definition.name: definition for definition in model.requests[0][1]}
+    assert "echo" in exposed
+    assert exposed["echo"].description == "Echo the provided text back to the model."
+    assert log.read_text() == "FONCK_TOOL_OK\n"
+    tool_messages = [message for message in model.requests[1][0] if message.role == "tool"]
+    assert tool_messages[-1].content == "echo: FONCK_TOOL_OK"
+    assert session.objectives == ["Use the echo tool"]
+    assert session.status is SessionStatus.COMPLETED
+    assert session.next_action == "completed"

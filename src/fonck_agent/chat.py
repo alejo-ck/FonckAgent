@@ -22,7 +22,8 @@ from fonck_agent.sessions.repository import (
 )
 from fonck_agent.skills import Skill, SkillError, SkillRegistry
 from fonck_agent.terminal import ConsoleAction, InteractiveConsole, TerminalConsole
-from fonck_agent.tools.shell import ShellRequest
+from fonck_agent.tools.base import ApprovalRequest
+from fonck_agent.tools.registry import format_tools
 from fonck_agent.ui import (
     ChatPresenter,
     PlainPresenter,
@@ -175,6 +176,12 @@ class ChatInterface:
             return
         self._list_skills()
 
+    def _handle_tools(self, argument: str) -> None:
+        if argument:
+            self.presenter.print("Usage: /tools")
+            return
+        self.presenter.print("\n".join(format_tools(self.orchestrator.tools)))
+
     def _handle_load_skill(self, argument: str) -> None:
         if argument:
             self.presenter.print("Usage: /load-skill")
@@ -313,6 +320,8 @@ class ChatInterface:
             self._handle_skills(argument.strip())
         elif command == "/load-skill":
             self._handle_load_skill(argument.strip())
+        elif command == "/tools":
+            self._handle_tools(argument.strip())
         elif command == "/compact":
             self._handle_compact(argument.strip())
         elif command == "/clear":
@@ -573,13 +582,14 @@ class ChatInterface:
                 f"Tokens: {usage.total_tokens}; {format_token_split(usage)}"
             )
 
-    def _approve(self, request: ShellRequest) -> bool:
+    def _approve(self, request: ApprovalRequest) -> bool:
         if self._console is not None:
             return self._console.approve(request)
         self.presenter.suspend()
         try:
-            self.presenter.print(f"Command: {request.command}")
-            self.presenter.print(f"Working directory: {request.working_directory}")
+            self.presenter.print(request.title)
+            for label, value in request.details:
+                self.presenter.print(f"{label}: {value}")
             try:
                 answer = self.input_fn("Approve? [y/N] ")
             except (EOFError, KeyboardInterrupt):

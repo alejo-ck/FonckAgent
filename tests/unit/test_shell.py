@@ -1,3 +1,4 @@
+import json
 import shlex
 import subprocess
 import sys
@@ -7,11 +8,13 @@ import pytest
 
 from fonck_agent.models.base import ToolCall
 from fonck_agent.policy import TrustedRootPolicy
+from fonck_agent.sessions.models import Session
 from fonck_agent.sessions.repository import SQLiteSessionRepository
+from fonck_agent.tools.base import ToolContext
 from fonck_agent.tools.shell import (
     ShellRequest,
     ShellTool,
-    record_shell_audit,
+    ShellToolAdapter,
 )
 
 
@@ -124,16 +127,199 @@ def test_shell_request_supports_relative_workspace(workspace: Path) -> None:
     assert request.working_directory == (workspace / "src").resolve()
 
 
-def test_results_are_recorded_in_session_audit(data_dir: Path, workspace: Path) -> None:
+def _context(
+    session: Session,
+    workspace: Path,
+    *,
+    approved: bool | None = None,
+) -> ToolContext:
+    return ToolContext(session=session, workspace=workspace, approved=approved)
+
+
+def test_adapter_runs_a_trusted_command_without_approval(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
     repository = SQLiteSessionRepository(data_dir / "sessions.db")
     session = repository.create_session(workspace)
-    tool = _tool(workspace)
-    request = ShellRequest("printf audited", workspace)
+    adapter = ShellToolAdapter(_tool(workspace))
+    call = ToolCall(id="call-1", name="shell", arguments={"command": "printf ok"})
 
-    result = tool.execute(request)
-    record_shell_audit(repository, session, request, result)
+    outcome = adapter.execute(call, _context(session, workspace))
 
-    restored = repository.get_session(session.id)
-    assert restored.events[-1].kind == "shell.result"
-    assert restored.events[-1].payload["result"]["stdout"] == "audited"
-    assert restored.events[-1].payload["result"]["approval"] == "auto"
+    payload = json.loads(outcome.content)
+    assert payload["status"] == "completed"
+    assert payload["stdout"] == "ok"
+    assert payload["approval"] == "auto"
+    assert outcome.message.startswith("shell finished (exit 0")
+    assert outcome.approval is None
+    assert [event.kind for event in outcome.events] == ["shell.request", "shell.result"]
+
+
+def test_adapter_asks_for_approval_before_touching_an_untrusted_directory(
+    data_dir: Path,
+    workspace: Path,
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    adapter = ShellToolAdapter(_tool(workspace))
+    call = ToolCall(
+        id="call-1",
+        name="shell",
+        arguments={"command": "printf no; touch marker", "working_directory": str(outside)},
+    )
+
+    outcome = adapter.execute(call, _context(session, workspace))
+
+    assert outcome.needs_approval is True
+    assert outcome.approval is not None
+    assert outcome.approval.title == "Shell command approval"
+    assert outcome.approval.details == (
+        ("Command", "printf no; touch marker"),
+        ("Working directory", str(outside)),
+    )
+    assert [event.kind for event in outcome.events] == ["shell.request"]
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("approved", "expected_status"),
+    [(True, "completed"), (False, "denied")],
+)
+def test_adapter_honours_the_approval_decision(
+    data_dir: Path,
+    workspace: Path,
+    tmp_path: Path,
+    approved: bool,
+    expected_status: str,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    adapter = ShellToolAdapter(_tool(workspace))
+    call = ToolCall(
+        id="call-1",
+        name="shell",
+        arguments={"command": "printf decided", "working_directory": str(outside)},
+    )
+
+    outcome = adapter.execute(call, _context(session, workspace, approved=approved))
+
+    payload = json.loads(outcome.content)
+    assert payload["status"] == expected_status
+    assert payload["approval"] == ("required" if approved else "denied")
+    assert payload["stdout"] == ("decided" if approved else "")
+
+
+def test_adapter_rejects_a_malformed_call_as_model_content(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    adapter = ShellToolAdapter(_tool(workspace))
+    call = ToolCall(id="call-1", name="shell", arguments={"command": "   "})
+
+    outcome = adapter.execute(call, _context(session, workspace))
+
+    assert json.loads(outcome.content) == {
+        "error": "Shell command must be a non-empty string"
+    }
+    assert outcome.events == ()
+    assert outcome.approval is None
+
+
+def test_adapter_reports_a_missing_working_directory(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    adapter = ShellToolAdapter(_tool(workspace))
+    call = ToolCall(
+        id="call-1",
+        name="shell",
+        arguments={"command": "pwd", "working_directory": "missing"},
+    )
+
+    outcome = adapter.execute(call, _context(session, workspace))
+
+    assert json.loads(outcome.content)["error"] == "Working directory is not a directory"
+    assert outcome.output == ("error: Working directory is not a directory",)
+    assert outcome.message == "shell finished (error, 0.00s)"
+
+
+def test_adapter_reports_a_command_that_prints_nothing(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    adapter = ShellToolAdapter(_tool(workspace))
+    call = ToolCall(id="call-1", name="shell", arguments={"command": "true"})
+
+    outcome = adapter.execute(call, _context(session, workspace))
+
+    assert outcome.output == ("(no output)",)
+
+
+def test_adapter_reports_truncation_and_stderr_in_its_output_rows(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    adapter = ShellToolAdapter(_tool(workspace, output_limit_bytes=32))
+    code = "import sys; print('out'); print('warning', file=sys.stderr); print('x' * 200)"
+    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+    call = ToolCall(id="call-1", name="shell", arguments={"command": command})
+
+    outcome = adapter.execute(call, _context(session, workspace))
+
+    assert outcome.output[0] == "out"
+    assert "… output truncated" in outcome.output
+    assert "! warning" in outcome.output
+
+
+def test_adapter_reports_a_timed_out_command(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    adapter = ShellToolAdapter(_tool(workspace, timeout_seconds=0.05))
+    call = ToolCall(id="call-1", name="shell", arguments={"command": "sleep 2"})
+
+    outcome = adapter.execute(call, _context(session, workspace))
+
+    assert outcome.output[0].startswith("timed out after ")
+    assert outcome.output[1] == "error: Command timed out"
+    assert outcome.message.startswith("shell finished (exit -9, ")
+
+
+def test_adapter_emits_progress_and_records_the_request_only_once(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    adapter = ShellToolAdapter(_tool(workspace))
+    call = ToolCall(id="call-1", name="shell", arguments={"command": "printf first"})
+    emitted: list[str] = []
+
+    context = ToolContext(
+        session=session,
+        workspace=workspace,
+        emit=lambda event: emitted.append(event.phase),
+    )
+    outcome = adapter.execute(call, context)
+    for event in outcome.events:
+        repository.append_event(session, event.kind, event.payload)
+    second = adapter.execute(call, _context(session, workspace))
+
+    assert [event.kind for event in second.events] == ["shell.result"]
+    assert emitted == ["tool.start"]
