@@ -173,6 +173,41 @@ def test_invalid_tool_arguments_are_rejected(raw_call: Any, expected: str) -> No
         adapter.generate([ChatMessage(role="user", content="Run something")])
 
 
+@pytest.mark.parametrize(
+    "usage",
+    [
+        pytest.param(
+            SimpleNamespace(
+                prompt_tokens=None,
+                completion_tokens=5,
+                total_tokens=25,
+                prompt_cache_hit_tokens=0,
+                prompt_cache_miss_tokens=0,
+            ),
+            id="null-count",
+        ),
+        pytest.param(
+            SimpleNamespace(
+                prompt_tokens="twenty",
+                completion_tokens=5,
+                total_tokens=25,
+                prompt_cache_hit_tokens=0,
+                prompt_cache_miss_tokens=0,
+            ),
+            id="non-numeric-count",
+        ),
+    ],
+)
+def test_invalid_token_usage_is_rejected(usage: Any) -> None:
+    response = _response()
+    response.usage = usage
+    client, _ = _client([response])
+    adapter = DeepSeekAdapter(api_key="secret", client=client)
+
+    with pytest.raises(ModelProviderError, match="invalid token usage"):
+        adapter.generate([ChatMessage(role="user", content="Hello")])
+
+
 def test_response_without_choices_is_rejected() -> None:
     response = SimpleNamespace(choices=[], usage=None)
     client, _ = _client([response])

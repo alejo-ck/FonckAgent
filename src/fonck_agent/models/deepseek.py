@@ -129,14 +129,12 @@ def _parse_usage(usage: Any | None) -> TokenUsage:
     if usage is None:
         return TokenUsage()
     try:
-        return TokenUsage.model_validate(
-            {
-                "prompt_tokens": getattr(usage, "prompt_tokens", 0),
-                "completion_tokens": getattr(usage, "completion_tokens", 0),
-                "total_tokens": getattr(usage, "total_tokens", 0),
-                "cache_hit_tokens": getattr(usage, "prompt_cache_hit_tokens", 0),
-                "cache_miss_tokens": getattr(usage, "prompt_cache_miss_tokens", 0),
-            }
+        return TokenUsage(
+            prompt_tokens=getattr(usage, "prompt_tokens", 0),
+            completion_tokens=getattr(usage, "completion_tokens", 0),
+            total_tokens=getattr(usage, "total_tokens", 0),
+            cache_hit_tokens=getattr(usage, "prompt_cache_hit_tokens", 0),
+            cache_miss_tokens=getattr(usage, "prompt_cache_miss_tokens", 0),
         )
     except ValidationError as exc:
         raise ModelProviderError("DeepSeek returned invalid token usage") from exc
