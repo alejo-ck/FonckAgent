@@ -3,14 +3,20 @@ from typing import Any
 
 from fonck_agent.models.base import ToolCall, ToolDefinition
 from fonck_agent.skills import Skill, SkillError, SkillRegistry
-from fonck_agent.tools.base import ToolContext, ToolEvent, ToolOutcome, error_content
+from fonck_agent.tools.base import (
+    Tool,
+    ToolContext,
+    ToolEvent,
+    ToolOutcome,
+    error_content,
+)
 
-BINDING_INSTRUCTIONS = (
+_BINDING_INSTRUCTIONS = (
     "This skill is now the active skill of this session. Its instructions are binding: "
     "follow them for every objective, starting with the current one."
 )
 
-SKILL_TOOL_DEFINITION = ToolDefinition(
+_SKILL_TOOL_DEFINITION = ToolDefinition(
     name="load_skill",
     description="Load the full instructions for an available skill by name.",
     parameters={
@@ -27,7 +33,7 @@ SKILL_TOOL_DEFINITION = ToolDefinition(
 )
 
 
-class SkillTool:
+class _SkillTool:
     def __init__(self, registry: SkillRegistry) -> None:
         self.registry = registry
 
@@ -43,20 +49,20 @@ class SkillTool:
             "name": skill.name,
             "directory": str(skill.directory),
             "body": skill.body,
-            "instructions": BINDING_INSTRUCTIONS,
+            "instructions": _BINDING_INSTRUCTIONS,
         }
         return json.dumps(payload, ensure_ascii=False), skill
 
 
-class SkillToolAdapter:
+class SkillToolAdapter(Tool):
     """The skill tool as the SDK sees it."""
 
     def __init__(self, registry: SkillRegistry) -> None:
-        self.tool = SkillTool(registry)
+        self.tool = _SkillTool(registry)
 
     @property
     def definition(self) -> ToolDefinition:
-        return SKILL_TOOL_DEFINITION
+        return _SKILL_TOOL_DEFINITION
 
     def execute(self, call: ToolCall, context: ToolContext) -> ToolOutcome:
         skill_name = str(call.arguments.get("name", "")).strip()

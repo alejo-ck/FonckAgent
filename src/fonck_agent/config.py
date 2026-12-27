@@ -1,22 +1,32 @@
 import json
 import os
 import tomllib
-from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Annotated
+
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+)
 
 DEFAULT_DATA_DIR = "~/.fonck"
-DEFAULT_TRUSTED_ROOT = "~/Workspace"
-DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
-DEFAULT_MAX_RETRIES = 2
+_DEFAULT_TRUSTED_ROOT = "~/Workspace"
+_DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
+_DEFAULT_MAX_RETRIES = 2
 DEFAULT_MAX_ITERATIONS = 1_000
 DEFAULT_LOOP_REPETITION_LIMIT = 3
-DEFAULT_SHELL_TIMEOUT_SECONDS = 60.0
-DEFAULT_SHELL_OUTPUT_LIMIT_BYTES = 65_536
+_DEFAULT_SHELL_TIMEOUT_SECONDS = 60.0
+_DEFAULT_SHELL_OUTPUT_LIMIT_BYTES = 65_536
 DEFAULT_CONTEXT_LIMIT_TOKENS = 200_000
 DEFAULT_AUTO_COMPACTION = True
 DEFAULT_COMPACTION_THRESHOLD_PERCENT = 80
 DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES = 4
-DEFAULT_AUTO_UPDATE = True
+_DEFAULT_AUTO_UPDATE = True
 DEFAULT_SELF_UPDATE_TIMEOUT_SECONDS = 30.0
 
 
@@ -24,19 +34,101 @@ class ConfigurationError(ValueError):
     pass
 
 
-@dataclass(frozen=True, slots=True)
-class LLMProviderConfig:
+def _trusted_roots(value: object) -> tuple[Path, ...]:
+    if not isinstance(value, list) or not all(isinstance(root, str) for root in value):
+        raise ConfigurationError("trusted_roots must be an array of directory strings")
+    return tuple(Path(root).expanduser().resolve() for root in value)
+
+
+def _positive_float(value: object, info: ValidationInfo) -> float:
+    name = info.field_name
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigurationError(f"{name} must be a number")
+    if value <= 0:
+        raise ConfigurationError(f"{name} must be greater than zero")
+    return float(value)
+
+
+def _nonnegative_int(value: object, info: ValidationInfo) -> int:
+    name = info.field_name
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigurationError(f"{name} must be an integer")
+    if value < 0:
+        raise ConfigurationError(f"{name} must not be negative")
+    return value
+
+
+def _positive_int(value: object, info: ValidationInfo) -> int:
+    parsed = _nonnegative_int(value, info)
+    if parsed == 0:
+        raise ConfigurationError(f"{info.field_name} must be greater than zero")
+    return parsed
+
+
+def _percent(value: object, info: ValidationInfo) -> int:
+    parsed = _nonnegative_int(value, info)
+    if not 1 <= parsed <= 100:
+        raise ConfigurationError(f"{info.field_name} must be between 1 and 100")
+    return parsed
+
+
+def _at_least_two_int(value: object, info: ValidationInfo) -> int:
+    parsed = _positive_int(value, info)
+    if parsed < 2:
+        raise ConfigurationError(f"{info.field_name} must be at least 2")
+    return parsed
+
+
+def _boolean(value: object, info: ValidationInfo) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigurationError(f"{info.field_name} must be a boolean")
+    return value
+
+
+def _configuration_error(exc: ValidationError) -> ConfigurationError:
+    for error in exc.errors():
+        cause = error.get("ctx", {}).get("error")
+        if isinstance(cause, ConfigurationError):
+            return cause
+    return ConfigurationError(str(exc))
+
+
+class LLMProviderConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     base_url: str
     models: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
-class LLMConfig:
-    providers: dict[str, LLMProviderConfig] = field(default_factory=dict)
+class LLMConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    providers: dict[str, LLMProviderConfig] = Field(default_factory=dict)
     default_provider: str = ""
     default_model: str = ""
     active_provider: str | None = None
     active_model: str | None = None
+
+    @field_validator("providers", mode="before")
+    @classmethod
+    def _check_providers(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            raise ConfigurationError("providers must be a JSON object")
+        for name, entry in value.items():
+            if isinstance(entry, LLMProviderConfig):
+                continue
+            if not isinstance(entry, dict):
+                raise ConfigurationError(f"Provider {name!r} must be a JSON object")
+            if not isinstance(entry.get("base_url"), str):
+                raise ConfigurationError(f"Provider {name!r} base_url must be a string")
+            models = entry.get("models", [])
+            if not isinstance(models, list) or not all(
+                isinstance(model, str) for model in models
+            ):
+                raise ConfigurationError(
+                    f"Provider {name!r} models must be a list of strings"
+                )
+        return value
 
     def resolve_model(self) -> tuple[str, str]:
         provider = self.active_provider or self.default_provider
@@ -49,28 +141,17 @@ class LLMConfig:
             )
         return provider, model
 
-    def provider_config(self, provider: str) -> LLMProviderConfig | None:
-        return self.providers.get(provider)
-
-    def is_valid_model(self, provider: str, model: str) -> bool:
-        provider_config = self.providers.get(provider)
-        if provider_config is None:
-            return False
-        if not provider_config.models:
-            return True
-        return model in provider_config.models
 
 
-@dataclass(frozen=True, slots=True)
-class Settings:
+class Settings(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     api_key: str | None
     model: str
     base_url: str
     provider: str
     workspace: Path
     data_dir: Path
-    config_file: Path
-    llm_config_file: Path
     llm_keys_file: Path
     trusted_roots: tuple[Path, ...]
     request_timeout_seconds: float
@@ -83,8 +164,6 @@ class Settings:
     auto_compaction: bool
     compaction_threshold_percent: int
     compaction_keep_recent_messages: int
-    auto_update: bool
-    self_update_timeout_seconds: float
 
     @property
     def database_path(self) -> Path:
@@ -95,21 +174,22 @@ class Settings:
         return self.data_dir / "tools"
 
 
-@dataclass(frozen=True, slots=True)
-class FileConfig:
-    trusted_roots: tuple[Path, ...]
-    request_timeout_seconds: float
-    max_retries: int
-    max_iterations: int
-    loop_repetition_limit: int
-    shell_timeout_seconds: float
-    shell_output_limit_bytes: int
-    context_limit_tokens: int
-    auto_compaction: bool
-    compaction_threshold_percent: int
-    compaction_keep_recent_messages: int
-    auto_update: bool
-    self_update_timeout_seconds: float
+class FileConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    trusted_roots: Annotated[tuple[Path, ...], BeforeValidator(_trusted_roots)]
+    request_timeout_seconds: Annotated[float, BeforeValidator(_positive_float)]
+    max_retries: Annotated[int, BeforeValidator(_nonnegative_int)]
+    max_iterations: Annotated[int, BeforeValidator(_positive_int)]
+    loop_repetition_limit: Annotated[int, BeforeValidator(_at_least_two_int)]
+    shell_timeout_seconds: Annotated[float, BeforeValidator(_positive_float)]
+    shell_output_limit_bytes: Annotated[int, BeforeValidator(_positive_int)]
+    context_limit_tokens: Annotated[int, BeforeValidator(_positive_int)]
+    auto_compaction: Annotated[bool, BeforeValidator(_boolean)]
+    compaction_threshold_percent: Annotated[int, BeforeValidator(_percent)]
+    compaction_keep_recent_messages: Annotated[int, BeforeValidator(_positive_int)]
+    auto_update: Annotated[bool, BeforeValidator(_boolean)]
+    self_update_timeout_seconds: Annotated[float, BeforeValidator(_positive_float)]
 
 
 def default_data_dir() -> Path:
@@ -134,7 +214,7 @@ def load_settings(
     file_config = _load_file_config(config_file)
     llm_config = load_llm_config(llm_config_file)
     provider, model = llm_config.resolve_model()
-    provider_config = llm_config.provider_config(provider)
+    provider_config = llm_config.providers.get(provider)
     if provider_config is None:
         raise ConfigurationError(
             f"LLM provider {provider!r} is not configured in {llm_config_file}. "
@@ -149,8 +229,6 @@ def load_settings(
         provider=provider,
         workspace=(workspace or Path.cwd()).expanduser().resolve(),
         data_dir=resolved_data_dir,
-        config_file=config_file,
-        llm_config_file=llm_config_file,
         llm_keys_file=llm_keys_file,
         trusted_roots=file_config.trusted_roots,
         request_timeout_seconds=file_config.request_timeout_seconds,
@@ -163,8 +241,6 @@ def load_settings(
         auto_compaction=file_config.auto_compaction,
         compaction_threshold_percent=file_config.compaction_threshold_percent,
         compaction_keep_recent_messages=file_config.compaction_keep_recent_messages,
-        auto_update=file_config.auto_update,
-        self_update_timeout_seconds=file_config.self_update_timeout_seconds,
     )
 
 
@@ -179,65 +255,30 @@ def load_llm_config(llm_config_file: Path) -> LLMConfig:
             data = json.load(stream)
     except (OSError, json.JSONDecodeError) as exc:
         raise ConfigurationError(f"Cannot read LLM config file: {llm_config_file}") from exc
+    try:
+        return LLMConfig.model_validate(_llm_config_document(data))
+    except ValidationError as exc:
+        raise _configuration_error(exc) from exc
+
+
+def _llm_config_document(data: object) -> dict[str, object]:
     if not isinstance(data, dict):
         raise ConfigurationError("LLM config file must contain a JSON object")
-    return LLMConfig(
-        providers=_parse_llm_providers(data.get("providers")),
-        default_provider=_required_config_string(data, "default_provider"),
-        default_model=_required_config_string(data, "default_model"),
-        active_provider=_optional_config_string(data, "active_provider"),
-        active_model=_optional_config_string(data, "active_model"),
-    )
-
-
-def _parse_llm_providers(raw_providers: object) -> dict[str, LLMProviderConfig]:
-    if not isinstance(raw_providers, dict):
-        raise ConfigurationError("providers must be a JSON object")
-    providers: dict[str, LLMProviderConfig] = {}
-    for name, raw_cfg in raw_providers.items():
-        if not isinstance(raw_cfg, dict):
-            raise ConfigurationError(f"Provider {name!r} must be a JSON object")
-        base_url = raw_cfg.get("base_url")
-        models = raw_cfg.get("models", [])
-        if not isinstance(base_url, str):
-            raise ConfigurationError(f"Provider {name!r} base_url must be a string")
-        if not isinstance(models, list) or not all(isinstance(m, str) for m in models):
-            raise ConfigurationError(f"Provider {name!r} models must be a list of strings")
-        providers[name] = LLMProviderConfig(base_url=base_url, models=tuple(models))
-    return providers
-
-
-def _required_config_string(data: dict[str, object], name: str) -> str:
-    value = data.get(name)
-    if not isinstance(value, str):
-        raise ConfigurationError(f"LLM config file must define {name} as a string")
-    return value
-
-
-def _optional_config_string(data: dict[str, object], name: str) -> str | None:
-    value = data.get(name)
-    if value is not None and not isinstance(value, str):
-        raise ConfigurationError(f"LLM config file {name} must be a string")
-    return value
+    for name in ("default_provider", "default_model"):
+        if not isinstance(data.get(name), str):
+            raise ConfigurationError(f"LLM config file must define {name} as a string")
+    for name in ("active_provider", "active_model"):
+        value = data.get(name)
+        if value is not None and not isinstance(value, str):
+            raise ConfigurationError(f"LLM config file {name} must be a string")
+    return data
 
 
 def save_llm_config(llm_config: LLMConfig, llm_config_file: Path) -> None:
     llm_config_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    data = {
-        "providers": {
-            name: {"base_url": cfg.base_url, "models": list(cfg.models)}
-            for name, cfg in llm_config.providers.items()
-        },
-        "default_provider": llm_config.default_provider,
-        "default_model": llm_config.default_model,
-    }
-    if llm_config.active_provider is not None:
-        data["active_provider"] = llm_config.active_provider
-    if llm_config.active_model is not None:
-        data["active_model"] = llm_config.active_model
     try:
         with llm_config_file.open("w", encoding="utf-8") as stream:
-            json.dump(data, stream, indent=2)
+            json.dump(llm_config.model_dump(mode="json", exclude_none=True), stream, indent=2)
             stream.write("\n")
     except OSError as exc:
         raise ConfigurationError(f"Cannot write LLM config file: {llm_config_file}") from exc
@@ -288,66 +329,41 @@ def _load_file_config(config_file: Path) -> FileConfig:
                 data = tomllib.load(stream)
         except (OSError, tomllib.TOMLDecodeError) as exc:
             raise ConfigurationError(f"Cannot read configuration: {config_file}") from exc
-    roots = data.get("trusted_roots", [DEFAULT_TRUSTED_ROOT])
-    if not isinstance(roots, list) or not all(isinstance(root, str) for root in roots):
-        raise ConfigurationError("trusted_roots must be an array of directory strings")
-    return FileConfig(
-        trusted_roots=tuple(Path(root).expanduser().resolve() for root in roots),
-        request_timeout_seconds=_positive_float(
-            data.get("request_timeout_seconds", DEFAULT_REQUEST_TIMEOUT_SECONDS),
-            "request_timeout_seconds",
-        ),
-        max_retries=_nonnegative_int(
-            data.get("max_retries", DEFAULT_MAX_RETRIES),
-            "max_retries",
-        ),
-        max_iterations=_positive_int(
-            data.get("max_iterations", DEFAULT_MAX_ITERATIONS),
-            "max_iterations",
-        ),
-        loop_repetition_limit=_at_least_two_int(
-            data.get("loop_repetition_limit", DEFAULT_LOOP_REPETITION_LIMIT),
-            "loop_repetition_limit",
-        ),
-        shell_timeout_seconds=_positive_float(
-            data.get("shell_timeout_seconds", DEFAULT_SHELL_TIMEOUT_SECONDS),
-            "shell_timeout_seconds",
-        ),
-        shell_output_limit_bytes=_positive_int(
-            data.get("shell_output_limit_bytes", DEFAULT_SHELL_OUTPUT_LIMIT_BYTES),
-            "shell_output_limit_bytes",
-        ),
-        context_limit_tokens=_positive_int(
-            data.get("context_limit_tokens", DEFAULT_CONTEXT_LIMIT_TOKENS),
-            "context_limit_tokens",
-        ),
-        auto_compaction=_boolean(
-            data.get("auto_compaction", DEFAULT_AUTO_COMPACTION),
-            "auto_compaction",
-        ),
-        compaction_threshold_percent=_percent(
-            data.get(
-                "compaction_threshold_percent",
-                DEFAULT_COMPACTION_THRESHOLD_PERCENT,
+    try:
+        return FileConfig(
+            trusted_roots=data.get("trusted_roots", [_DEFAULT_TRUSTED_ROOT]),
+            request_timeout_seconds=data.get(
+                "request_timeout_seconds", _DEFAULT_REQUEST_TIMEOUT_SECONDS
             ),
-            "compaction_threshold_percent",
-        ),
-        compaction_keep_recent_messages=_positive_int(
-            data.get(
+            max_retries=data.get("max_retries", _DEFAULT_MAX_RETRIES),
+            max_iterations=data.get("max_iterations", DEFAULT_MAX_ITERATIONS),
+            loop_repetition_limit=data.get(
+                "loop_repetition_limit", DEFAULT_LOOP_REPETITION_LIMIT
+            ),
+            shell_timeout_seconds=data.get(
+                "shell_timeout_seconds", _DEFAULT_SHELL_TIMEOUT_SECONDS
+            ),
+            shell_output_limit_bytes=data.get(
+                "shell_output_limit_bytes", _DEFAULT_SHELL_OUTPUT_LIMIT_BYTES
+            ),
+            context_limit_tokens=data.get(
+                "context_limit_tokens", DEFAULT_CONTEXT_LIMIT_TOKENS
+            ),
+            auto_compaction=data.get("auto_compaction", DEFAULT_AUTO_COMPACTION),
+            compaction_threshold_percent=data.get(
+                "compaction_threshold_percent", DEFAULT_COMPACTION_THRESHOLD_PERCENT
+            ),
+            compaction_keep_recent_messages=data.get(
                 "compaction_keep_recent_messages",
                 DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES,
             ),
-            "compaction_keep_recent_messages",
-        ),
-        auto_update=_boolean(
-            data.get("auto_update", DEFAULT_AUTO_UPDATE),
-            "auto_update",
-        ),
-        self_update_timeout_seconds=_positive_float(
-            data.get("self_update_timeout_seconds", DEFAULT_SELF_UPDATE_TIMEOUT_SECONDS),
-            "self_update_timeout_seconds",
-        ),
-    )
+            auto_update=data.get("auto_update", _DEFAULT_AUTO_UPDATE),
+            self_update_timeout_seconds=data.get(
+                "self_update_timeout_seconds", DEFAULT_SELF_UPDATE_TIMEOUT_SECONDS
+            ),
+        )
+    except ValidationError as exc:
+        raise _configuration_error(exc) from exc
 
 
 def _load_deepseek_api_key(llm_keys_file: Path, provider: str) -> str:
@@ -371,44 +387,3 @@ def _load_deepseek_api_key(llm_keys_file: Path, provider: str) -> str:
     return api_key
 
 
-def _positive_float(value: object, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ConfigurationError(f"{name} must be a number")
-    if value <= 0:
-        raise ConfigurationError(f"{name} must be greater than zero")
-    return float(value)
-
-
-def _positive_int(value: object, name: str) -> int:
-    parsed = _nonnegative_int(value, name)
-    if parsed == 0:
-        raise ConfigurationError(f"{name} must be greater than zero")
-    return parsed
-
-
-def _percent(value: object, name: str) -> int:
-    parsed = _nonnegative_int(value, name)
-    if not 1 <= parsed <= 100:
-        raise ConfigurationError(f"{name} must be between 1 and 100")
-    return parsed
-
-
-def _at_least_two_int(value: object, name: str) -> int:
-    parsed = _positive_int(value, name)
-    if parsed < 2:
-        raise ConfigurationError(f"{name} must be at least 2")
-    return parsed
-
-
-def _boolean(value: object, name: str) -> bool:
-    if not isinstance(value, bool):
-        raise ConfigurationError(f"{name} must be a boolean")
-    return value
-
-
-def _nonnegative_int(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ConfigurationError(f"{name} must be an integer")
-    if value < 0:
-        raise ConfigurationError(f"{name} must not be negative")
-    return value

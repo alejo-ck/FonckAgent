@@ -7,6 +7,7 @@ import pytest
 from fonck_agent.models.base import ToolCall, ToolDefinition
 from fonck_agent.sessions.models import Session
 from fonck_agent.tools.base import (
+    Tool,
     ToolContext,
     ToolOutcome,
     ToolRegistrationError,
@@ -23,7 +24,7 @@ PARAMETERS: dict[str, Any] = {
 }
 
 
-class _Tool:
+class _Tool(Tool):
     def __init__(self, name: str, parameters: dict[str, Any] | None = None) -> None:
         self._definition = ToolDefinition(
             name=name,
@@ -163,6 +164,39 @@ def test_registry_rejects_a_tool_without_a_description() -> None:
 
     with pytest.raises(ToolRegistrationError, match="needs a description"):
         ToolRegistry().register(_Nameless("silent"))
+
+
+@pytest.mark.parametrize("omitted", ["definition", "execute"])
+def test_a_tool_missing_an_abstract_member_cannot_be_instantiated(
+    omitted: str,
+) -> None:
+    members: dict[str, Any] = {
+        "definition": property(
+            lambda self: ToolDefinition(
+                name="partial", description="Partial tool", parameters=PARAMETERS
+            )
+        ),
+        "execute": lambda self, call, context: ToolOutcome(content=""),
+    }
+    del members[omitted]
+
+    partial = type("_Partial", (Tool,), members)
+
+    with pytest.raises(TypeError, match=omitted):
+        partial()
+
+
+def test_a_duck_typed_tool_is_rejected_at_registration() -> None:
+    class _NotATool:
+        definition = ToolDefinition(
+            name="impostor", description="Looks like a tool", parameters=PARAMETERS
+        )
+
+        def execute(self, call: object, context: object) -> ToolOutcome:
+            return ToolOutcome(content="")
+
+    with pytest.raises(ToolRegistrationError, match="_NotATool must subclass Tool"):
+        ToolRegistry().register(_NotATool())  # type: ignore[arg-type]
 
 
 def test_every_registered_tool_is_listed_with_its_source() -> None:

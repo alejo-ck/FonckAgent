@@ -4,9 +4,11 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from openai import APIConnectionError, APIStatusError, OpenAI
+from pydantic import ValidationError
 
 from fonck_agent.models.base import (
     ChatMessage,
+    ModelAdapter,
     ModelAuthenticationError,
     ModelProviderError,
     ModelRateLimitError,
@@ -17,7 +19,7 @@ from fonck_agent.models.base import (
 )
 
 
-class DeepSeekAdapter:
+class DeepSeekAdapter(ModelAdapter):
     def __init__(
         self,
         *,
@@ -115,19 +117,25 @@ def _parse_tool_call(call: Any) -> ToolCall:
         raise ModelProviderError("DeepSeek returned invalid tool arguments") from exc
     if not isinstance(arguments, dict):
         raise ModelProviderError("DeepSeek tool arguments must be a JSON object")
-    return ToolCall(id=call.id, name=call.function.name, arguments=arguments)
+    try:
+        return ToolCall(id=call.id, name=call.function.name, arguments=arguments)
+    except ValidationError as exc:
+        raise ModelProviderError("DeepSeek returned an invalid tool call") from exc
 
 
 def _parse_usage(usage: Any | None) -> TokenUsage:
     if usage is None:
         return TokenUsage()
-    return TokenUsage(
-        prompt_tokens=getattr(usage, "prompt_tokens", 0),
-        completion_tokens=getattr(usage, "completion_tokens", 0),
-        total_tokens=getattr(usage, "total_tokens", 0),
-        cache_hit_tokens=getattr(usage, "prompt_cache_hit_tokens", 0),
-        cache_miss_tokens=getattr(usage, "prompt_cache_miss_tokens", 0),
-    )
+    try:
+        return TokenUsage(
+            prompt_tokens=getattr(usage, "prompt_tokens", 0),
+            completion_tokens=getattr(usage, "completion_tokens", 0),
+            total_tokens=getattr(usage, "total_tokens", 0),
+            cache_hit_tokens=getattr(usage, "prompt_cache_hit_tokens", 0),
+            cache_miss_tokens=getattr(usage, "prompt_cache_miss_tokens", 0),
+        )
+    except ValidationError as exc:
+        raise ModelProviderError("DeepSeek returned invalid token usage") from exc
 
 
 def _is_retryable(error: Exception) -> bool:

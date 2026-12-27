@@ -1,9 +1,11 @@
-from dataclasses import dataclass
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict
 
-@dataclass(frozen=True, slots=True)
-class PolicyDecision:
+
+class PolicyDecision(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     auto_approved: bool
     trusted_root: Path | None
     workspace: Path

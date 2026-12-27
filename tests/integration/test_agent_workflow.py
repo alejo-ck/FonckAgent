@@ -131,6 +131,10 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
             usage=TokenUsage(prompt_tokens=12, completion_tokens=4, total_tokens=16),
         ),
         ModelResponse(
+            content="Answer after unload",
+            usage=TokenUsage(prompt_tokens=8, completion_tokens=2, total_tokens=10),
+        ),
+        ModelResponse(
             content="Big answer",
             usage=TokenUsage(prompt_tokens=900, completion_tokens=200, total_tokens=1100),
         ),
@@ -163,6 +167,9 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
                     "/load-skill",
                     "1",
                     "Create note",
+                    "/unload-skill",
+                    "Objective after unload",
+                    "/skills",
                     "/clear",
                     "First big objective",
                     "Second objective after compaction",
@@ -188,10 +195,18 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
         old_session_prompt
     )
     assert "Follow the integration steps." in old_session_prompt
-    assert "Active skill: demo-skill (binding until another skill is loaded or /clear)" in (
+    assert "Active skill: demo-skill (binding until another skill is loaded or /unload-skill)" in (
         output
     )
+    after_unload_prompt = adapter.requests[3][0][0].content or ""
+    assert "Active skill:" not in after_unload_prompt
+    assert "Follow the integration steps." not in after_unload_prompt
     rendered = "\n".join(output)
+    assert (
+        'Skill "demo-skill" is no longer binding. Use /skills to see the current state.'
+        in rendered
+    )
+    assert not any("(active)" in line for line in output)
     assert f'Skill "demo-skill" loaded from {skill_dir.resolve()}' in rendered
     assert "[iter 1/1000] requesting deepseek-api/deepseek-flash…" in rendered
     assert "running shell:" in rendered
@@ -222,10 +237,12 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
     assert old_session.objectives == [
         SKILL_EXECUTION_PROMPT.format(name="demo-skill"),
         "Create note",
+        "Objective after unload",
     ]
     assert old_session.status.value == "completed"
     assert old_session.messages[1].content.startswith('Skill "demo-skill" loaded.')
     assert any(event.kind == "skill.loaded" for event in old_session.events)
+    assert any(event.kind == "skill.unloaded" for event in old_session.events)
 
     new_session = repository.get_session(new_id)
     assert new_session.objectives == ["First big objective", "Second objective after compaction"]
@@ -270,6 +287,7 @@ def test_chat_ux_workflow_with_skills_clear_and_compaction(
     assert resumed_old.objectives == [
         SKILL_EXECUTION_PROMPT.format(name="demo-skill"),
         "Create note",
+        "Objective after unload",
         "Follow up",
     ]
     assert resumed_old.status.value == "completed"
@@ -413,17 +431,15 @@ def test_command_completion_runs_the_selected_command(
 
 _ECHO_TOOL_SOURCE = '''from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 
 from fonck_agent.models.base import ToolCall, ToolDefinition
-from fonck_agent.tools.base import ToolContext, ToolOutcome
+from fonck_agent.tools.base import Tool, ToolContext, ToolOutcome
 
 LOG = Path({log!r})
 
 
-@dataclass(frozen=True)
-class EchoTool:
+class EchoTool(Tool):
     definition = ToolDefinition(
         name="echo",
         description="Echo the provided text back to the model.",

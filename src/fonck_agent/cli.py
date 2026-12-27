@@ -40,12 +40,12 @@ app = typer.Typer(
     no_args_is_help=False,
 )
 
-models_app = typer.Typer(name="models", help="Manage LLM model provider configurations")
-app.add_typer(models_app, name="models")
+_models_app = typer.Typer(name="models", help="Manage LLM model provider configurations")
+app.add_typer(_models_app, name="models")
 
 
 @dataclass(slots=True)
-class Runtime:
+class _Runtime:
     settings: Settings
     repository: SQLiteSessionRepository
     orchestrator: AgentOrchestrator
@@ -57,7 +57,7 @@ def build_skill_registry(settings: Settings) -> SkillRegistry:
     return SkillRegistry([settings.data_dir / "skills"])
 
 
-def build_shell_tool(settings: Settings) -> ShellTool:
+def _build_shell_tool(settings: Settings) -> ShellTool:
     return ShellTool(
         TrustedRootPolicy(settings.trusted_roots),
         timeout_seconds=settings.shell_timeout_seconds,
@@ -72,7 +72,7 @@ def build_tools(
 ) -> ToolRegistry:
     """Built-in tools plus whatever lives in <data_dir>/tools."""
     registry = ToolRegistry()
-    shell_tool = shell if shell is not None else build_shell_tool(settings)
+    shell_tool = shell if shell is not None else _build_shell_tool(settings)
     skill_registry = skills if skills is not None else build_skill_registry(settings)
     registry.register(ShellToolAdapter(shell_tool))
     registry.register(SkillToolAdapter(skill_registry))
@@ -81,7 +81,7 @@ def build_tools(
     return registry
 
 
-def build_runtime(settings: Settings, model: ModelAdapter | None = None) -> Runtime:
+def build_runtime(settings: Settings, model: ModelAdapter | None = None) -> _Runtime:
     if model is None:
         if not settings.api_key:
             raise ConfigurationError(f"DeepSeek API key file is required: {settings.llm_keys_file}")
@@ -107,7 +107,7 @@ def build_runtime(settings: Settings, model: ModelAdapter | None = None) -> Runt
         compaction_keep_recent_messages=settings.compaction_keep_recent_messages,
         skills=skills,
     )
-    return Runtime(
+    return _Runtime(
         settings=settings,
         repository=repository,
         orchestrator=orchestrator,
@@ -127,7 +127,7 @@ def _load_config_file(*, allow_missing: bool = False) -> tuple[LLMConfig, Path]:
     return load_llm_config(llm_config_file), llm_config_file
 
 
-def _chat_interface(runtime: Runtime) -> ChatInterface:
+def _chat_interface(runtime: _Runtime) -> ChatInterface:
     settings = runtime.settings
     return ChatInterface(
         repository=runtime.repository,
@@ -203,7 +203,7 @@ def tools_command() -> None:
         raise _cli_error(str(exc)) from exc
 
 
-@models_app.command("select")
+@_models_app.command("select")
 def models_select(provider: str, model: str) -> None:
     """Select the active LLM provider and model."""
     try:
@@ -229,7 +229,7 @@ def models_select(provider: str, model: str) -> None:
         raise _cli_error(str(exc)) from exc
 
 
-@models_app.command("list")
+@_models_app.command("list")
 def models_list() -> None:
     """List configured LLM providers and models."""
     try:
@@ -247,7 +247,7 @@ def models_list() -> None:
         raise _cli_error(str(exc)) from exc
 
 
-@models_app.command("show")
+@_models_app.command("show")
 def models_show() -> None:
     """Show the currently configured LLM provider and model."""
     try:
@@ -269,7 +269,7 @@ def models_show() -> None:
         raise _cli_error(str(exc)) from exc
 
 
-@models_app.command("add")
+@_models_app.command("add")
 def models_add(
     provider: str,
     base_url: str,
@@ -301,7 +301,7 @@ def models_add(
         raise _cli_error(str(exc)) from exc
 
 
-@models_app.command("remove")
+@_models_app.command("remove")
 def models_remove(provider: str) -> None:
     """Remove an LLM provider configuration."""
     try:
@@ -332,7 +332,7 @@ def models_remove(provider: str) -> None:
         raise _cli_error(str(exc)) from exc
 
 
-@models_app.command("edit")
+@_models_app.command("edit")
 def models_edit(
     provider: str,
     base_url: str | None = typer.Argument(None, help="New provider base URL."),
@@ -364,7 +364,7 @@ def models_edit(
         raise _cli_error(str(exc)) from exc
 
 
-@models_app.command("key")
+@_models_app.command("key")
 def models_key(
     provider: str,
     api_key: str | None = typer.Argument(

@@ -8,9 +8,10 @@ import termios
 import threading
 import time
 import tty
+from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol, TextIO
+from typing import Literal, TextIO
 
 from fonck_agent.commands import Command
 from fonck_agent.completion import CommandCompletion
@@ -22,6 +23,7 @@ from fonck_agent.ui import (
     SKILL_NAME_ANSI,
     STATUS_ANSI,
     STATUS_SPINNER_ANSI,
+    ChatPresenter,
     StatusSnapshot,
     fit_styled,
     fit_text,
@@ -155,7 +157,6 @@ _CONTROL_KEYS = {
     "\x15": "ctrl_u",
     "\x17": "ctrl_w",
 }
-_PASTE_START = "\x1b[200~"
 _PASTE_END = "\x1b[201~"
 _PASTE_MODE_ON = "\x1b[?2004h"
 _PASTE_MODE_OFF = "\x1b[?2004l"
@@ -357,44 +358,29 @@ def _selector_answer(selector: Selector, key: Key) -> tuple[bool, int | None]:
     return False, None
 
 
-class InteractiveConsole(Protocol):
+class InteractiveConsole(ChatPresenter, ABC):
+    """A presenter that also owns the prompt, the queue and the approval dialog."""
+
+    @abstractmethod
     def set_commands(self, commands: Sequence[Command]) -> None: ...
 
+    @abstractmethod
     def start(self) -> None: ...
 
+    @abstractmethod
     def poll(self, timeout: float) -> list[ConsoleAction]: ...
 
+    @abstractmethod
     def select(self, prompt: str, options: list[SelectOption]) -> int | None: ...
 
+    @abstractmethod
     def set_busy(self, busy: bool) -> None: ...
 
+    @abstractmethod
     def set_queued(self, count: int) -> None: ...
 
+    @abstractmethod
     def approve(self, request: ApprovalRequest) -> bool: ...
-
-    def print(self, message: str) -> None: ...
-
-    def print_styled(self, message: str, *, kind: str = "") -> None: ...
-
-    def print_output(self, title: str, lines: Sequence[str]) -> None: ...
-
-    def print_final(self, message: str) -> None: ...
-
-    def print_skill(
-        self,
-        name: str,
-        description: str,
-        *,
-        prefix: str = "",
-    ) -> None: ...
-
-    def update_status(self, snapshot: StatusSnapshot) -> None: ...
-
-    def suspend(self) -> None: ...
-
-    def resume(self) -> None: ...
-
-    def close(self) -> None: ...
 
 
 @dataclass
@@ -421,7 +407,7 @@ class _PendingApproval:
     event: threading.Event
     answer: bool = False
 
-class TerminalConsole:
+class TerminalConsole(InteractiveConsole):
     _PROMPT = "fonck> "
     _APPROVAL_PROMPT = "Approve? [y/N] "
 

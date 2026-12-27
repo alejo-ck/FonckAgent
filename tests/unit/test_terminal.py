@@ -1590,6 +1590,7 @@ def test_polling_does_not_repaint_while_the_agent_is_idle(monkeypatch) -> None:
                 "/models",
                 "/skills",
                 "/load-skill",
+                "/unload-skill",
                 "/tools",
                 "/compact",
                 "/clear",
@@ -1621,7 +1622,7 @@ def test_completion_matches_prefixes_and_closes_on_exact_or_argumented_input(
     ("buffer", "steps", "expected_index"),
     [
         ("/", [1], 1),
-        ("/", [-1], 9),
+        ("/", [-1], 10),
         ("/", [1, 1, -1], 1),
         ("/mo", [1], 0),
         ("/zz", [1], 0),

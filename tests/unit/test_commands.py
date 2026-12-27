@@ -23,6 +23,7 @@ def test_help_text_lists_every_command_with_its_description(command) -> None:
         ("/resume", "/resume "),
         ("/models", "/models "),
         ("/load-skill", "/load-skill "),
+        ("/unload-skill", "/unload-skill"),
         ("/help", "/help"),
         ("/exit", "/exit"),
     ],

@@ -4,14 +4,11 @@ from fonck_agent.tools.discovery import discover_tools
 from fonck_agent.tools.registry import ToolRegistry
 
 VALID_TOOL = '''
-from dataclasses import dataclass
-
 from fonck_agent.models.base import ToolDefinition
-from fonck_agent.tools.base import ToolContext, ToolOutcome
+from fonck_agent.tools.base import Tool, ToolContext, ToolOutcome
 
 
-@dataclass(frozen=True)
-class EchoTool:
+class EchoTool(Tool):
     @property
     def definition(self) -> ToolDefinition:
         return ToolDefinition(

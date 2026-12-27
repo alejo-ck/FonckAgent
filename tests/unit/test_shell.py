@@ -23,7 +23,7 @@ def _tool(workspace: Path, **kwargs: float) -> ShellTool:
 
 
 def test_trusted_command_runs_without_individual_approval(workspace: Path) -> None:
-    result = _tool(workspace).execute(ShellRequest("printf hello", workspace))
+    result = _tool(workspace).execute(ShellRequest(command="printf hello", working_directory=workspace))
 
     assert result.status == "completed"
     assert result.approval == "auto"
@@ -33,7 +33,7 @@ def test_trusted_command_runs_without_individual_approval(workspace: Path) -> No
 
 def test_nonzero_exit_and_stderr_are_structured(workspace: Path) -> None:
     result = _tool(workspace).execute(
-        ShellRequest("printf failure >&2; exit 7", workspace)
+        ShellRequest(command="printf failure >&2; exit 7", working_directory=workspace)
     )
 
     assert result.status == "completed"
@@ -60,7 +60,7 @@ def test_untrusted_pending_or_denied_command_never_starts(
 
     monkeypatch.setattr(subprocess, "Popen", fail_if_started)
     result = _tool(workspace).execute(
-        ShellRequest("printf forbidden", outside), approved=approved
+        ShellRequest(command="printf forbidden", working_directory=outside), approved=approved
     )
 
     assert result.status == expected_status
@@ -74,7 +74,7 @@ def test_untrusted_command_can_be_explicitly_approved(
     outside.mkdir()
 
     result = _tool(workspace).execute(
-        ShellRequest("printf approved", outside), approved=True
+        ShellRequest(command="printf approved", working_directory=outside), approved=True
     )
 
     assert result.status == "completed"
@@ -84,7 +84,7 @@ def test_untrusted_command_can_be_explicitly_approved(
 
 def test_timeout_terminates_command(workspace: Path) -> None:
     result = _tool(workspace, timeout_seconds=0.05).execute(
-        ShellRequest("sleep 2", workspace)
+        ShellRequest(command="sleep 2", working_directory=workspace)
     )
 
     assert result.status == "timeout"
@@ -97,7 +97,7 @@ def test_output_is_truncated_and_marked(workspace: Path) -> None:
     command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
 
     result = _tool(workspace, output_limit_bytes=16).execute(
-        ShellRequest(command, workspace)
+        ShellRequest(command=command, working_directory=workspace)
     )
 
     assert result.stdout_truncated is True
@@ -108,7 +108,7 @@ def test_output_is_truncated_and_marked(workspace: Path) -> None:
 def test_invalid_working_directory_returns_error(workspace: Path) -> None:
     missing = workspace / "missing"
 
-    result = _tool(workspace).execute(ShellRequest("pwd", missing))
+    result = _tool(workspace).execute(ShellRequest(command="pwd", working_directory=missing))
 
     assert result.status == "error"
     assert result.exit_code is None

@@ -178,6 +178,7 @@ In-chat commands:
 | `/skills` | List discovered skills |
 | `/tools` | List the tools the agent can call |
 | `/load-skill` | Open an interactive selector and immediately start applying the chosen skill, whose instructions then become binding |
+| `/unload-skill` | Deactivate the active skill so its instructions stop being binding |
 | `/compact` | Compact conversation context now |
 | `/clear` | Start a new session in the same workspace (the old session stays resumable) |
 | `/help` | Show in-chat help |
@@ -295,17 +296,19 @@ When skills are available, the system prompt lists them and the model can call t
 |---|---|
 | `/skills` | List discovered skills, marking the active one with `(active)` |
 | `/load-skill` | Open an interactive selector, choose a skill, and start applying it (its instructions become binding) |
+| `/unload-skill` | Deactivate the active skill so its instructions stop being binding |
 | `/compact` | Summarize older messages now (manual context compaction) |
 
 ### Active skill
 
-A loaded skill becomes the session's active skill. Its instructions are injected into the system prompt as an `Active skill: <name>` block (name, absolute skill directory, a binding notice, and the skill body), so they are in force for every following objective without you restating them. The block is present from the next objective onward, remains after context compaction, and survives `fonck resume` because the active skill is derived from the session's last `skill.loaded` event.
+A loaded skill becomes the session's active skill. Its instructions are injected into the system prompt as an `Active skill: <name>` block (name, absolute skill directory, a binding notice, and the skill body), so they are in force for every following objective without you restating them. The block is present from the next objective onward, remains after context compaction, and survives `fonck resume` because the active skill is derived from the session's newest `skill.loaded` or `skill.unloaded` event.
 
 - Loading another skill replaces the active one (last load wins).
+- `/unload-skill` deactivates the active skill: a `skill.unloaded` event is recorded and the `Active skill:` block leaves the system prompt, so the skill's instructions stop being binding without starting a new session. Conversation history keeps the skill message that was already injected; the system-prompt block is what is removed. `/skills` then marks no skill as `(active)`, and `/load-skill` re-activates a skill.
 - `/clear` starts a new session with no active skill; the previous session keeps its own active skill when resumed.
-- The `load_skill` tool result also states that the skill is now binding, and `/load-skill` prints an `Active skill: <name> (binding until another skill is loaded or /clear)` confirmation.
+- The `load_skill` tool result also states that the skill is now binding, and `/load-skill` prints an `Active skill: <name> (binding until another skill is loaded or /unload-skill)` confirmation.
 
-In the terminal, `/load-skill` opens a selector: use Up/Down to highlight a skill and Enter to load it, type a number for quick selection, or press Ctrl+C to cancel. In non-interactive mode it falls back to a numbered prompt. `/load-skill` and the `load_skill` tool record a `skill.loaded` event (name and path).
+In the terminal, `/load-skill` opens a selector: use Up/Down to highlight a skill and Enter to load it, type a number for quick selection, or press Ctrl+C to cancel. In non-interactive mode it falls back to a numbered prompt. `/load-skill` and the `load_skill` tool record a `skill.loaded` event (name and path); `/unload-skill` records a `skill.unloaded` event.
 
 ### Starting a skill right away
 
@@ -340,20 +343,18 @@ tool by removing the module that registers it.
 
 A tool is one Python module in `~/.fonck/tools/` that calls `register(registry)`. The module gets a
 registry object whose only job is to accept your tools; raise or return nothing and the tool is
-registered under `user:<filename>`.
+registered under `user:<filename>`. Every tool subclasses `Tool` — a plain class that only happens to
+have a `definition` and an `execute` is rejected at registration with a warning.
 
 ```python
 # ~/.fonck/tools/echo_tool.py
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from fonck_agent.models.base import ToolCall, ToolDefinition
-from fonck_agent.tools.base import ToolContext, ToolOutcome
+from fonck_agent.tools.base import Tool, ToolContext, ToolOutcome
 
 
-@dataclass(frozen=True)
-class EchoTool:
+class EchoTool(Tool):
     definition = ToolDefinition(
         name="echo",
         description="Echo the provided text back to the model.",
@@ -375,6 +376,8 @@ def register(registry) -> None:
 
 The contract:
 
+- The class subclasses `fonck_agent.tools.base.Tool`; a subclass that omits `definition` or `execute`
+  cannot be instantiated.
 - `definition` is a `ToolDefinition` (name, description, JSON-schema `parameters`).
 - `execute(call, context)` returns a `ToolOutcome` carrying the `content` handed back to the model, the
   progress `message`, optional collapsible `output` rows, audit `events`, and an optional
@@ -390,8 +393,9 @@ The contract:
 - Tools must not import the orchestrator; `context` carries the session, the workspace, the approval
   decision, and the progress reporter, and nothing else.
 
-Discovery tolerates mistakes: a module that fails to import, has no callable `register`, or registers a
-name that is already taken is skipped with a warning on stderr, and `fonck` starts normally.
+Discovery tolerates mistakes: a module that fails to import, has no callable `register`, registers a
+class that does not subclass `Tool`, or registers a name that is already taken is skipped with a
+warning on stderr, and `fonck` starts normally.
 
 Tools are local modules only — distribution through installed Python entry points is not available yet.
 

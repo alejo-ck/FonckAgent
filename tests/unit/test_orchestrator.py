@@ -7,6 +7,7 @@ from support import shell_tools
 from fonck_agent.compaction import COMPACTION_PROMPT, SUMMARY_PREFIX
 from fonck_agent.models.base import (
     ChatMessage,
+    ModelAdapter,
     ModelProviderError,
     ModelResponse,
     TokenUsage,
@@ -23,7 +24,7 @@ from fonck_agent.orchestrator import (
 from fonck_agent.sessions.models import SessionStatus
 from fonck_agent.sessions.repository import SQLiteSessionRepository
 from fonck_agent.skills import SkillRegistry
-from fonck_agent.tools.base import ApprovalRequest, ToolContext, ToolOutcome
+from fonck_agent.tools.base import ApprovalRequest, Tool, ToolContext, ToolOutcome
 from fonck_agent.tools.registry import ToolRegistry
 
 
@@ -549,7 +550,7 @@ def test_objective_progress_matches_persisted_events(
 
 
 def test_provider_error_marks_session_failed(data_dir: Path, workspace: Path) -> None:
-    class BrokenAdapter:
+    class BrokenAdapter(ModelAdapter):
         def generate(self, messages: object, tools: object = ()) -> ModelResponse:
             raise ModelProviderError("Provider unavailable")
 
@@ -650,23 +651,85 @@ def test_load_skill_unknown_returns_error_content_and_continues(
 
 
 @pytest.mark.parametrize(
-    ("with_registry", "payloads", "expected"),
+    ("with_registry", "events", "expected"),
     [
-        pytest.param(False, [{"name": "demo"}], None, id="no-registry"),
-        pytest.param(True, [], None, id="no-skill-loaded-event"),
-        pytest.param(True, [{"name": "demo"}], "demo", id="single-load"),
-        pytest.param(True, [{"name": "demo"}, {"name": "other"}], "other", id="last-load-wins"),
-        pytest.param(True, [{"name": "demo"}, {"name": "demo"}], "demo", id="same-skill-twice"),
-        pytest.param(True, [{"name": "ghost"}, {"name": "demo"}], "demo", id="older-ghost-newest-ok"),
-        pytest.param(True, [{"name": "demo"}, {"name": "ghost"}], None, id="newest-ghost-no-fallback"),
-        pytest.param(True, [{"name": "demo"}, {}], None, id="newest-event-without-name"),
-        pytest.param(True, [{"name": "demo"}, {"name": 7}], None, id="newest-event-name-not-str"),
-        pytest.param(True, [{"name": "demo"}, {"name": "   "}], None, id="newest-event-name-blank"),
+        pytest.param(
+            False, [("skill.loaded", {"name": "demo"})], None, id="no-registry"
+        ),
+        pytest.param(True, [], None, id="no-skill-event"),
+        pytest.param(
+            True, [("skill.loaded", {"name": "demo"})], "demo", id="single-load"
+        ),
+        pytest.param(
+            True,
+            [("skill.loaded", {"name": "demo"}), ("skill.loaded", {"name": "other"})],
+            "other",
+            id="last-load-wins",
+        ),
+        pytest.param(
+            True,
+            [("skill.loaded", {"name": "demo"}), ("skill.loaded", {"name": "demo"})],
+            "demo",
+            id="same-skill-twice",
+        ),
+        pytest.param(
+            True,
+            [("skill.loaded", {"name": "ghost"}), ("skill.loaded", {"name": "demo"})],
+            "demo",
+            id="older-ghost-newest-ok",
+        ),
+        pytest.param(
+            True,
+            [("skill.loaded", {"name": "demo"}), ("skill.loaded", {"name": "ghost"})],
+            None,
+            id="newest-ghost-no-fallback",
+        ),
+        pytest.param(
+            True, [("skill.loaded", {"name": "demo"}), ("skill.loaded", {})], None,
+            id="newest-event-without-name",
+        ),
+        pytest.param(
+            True,
+            [("skill.loaded", {"name": "demo"}), ("skill.loaded", {"name": 7})],
+            None,
+            id="newest-event-name-not-str",
+        ),
+        pytest.param(
+            True,
+            [("skill.loaded", {"name": "demo"}), ("skill.loaded", {"name": "   "})],
+            None,
+            id="newest-event-name-blank",
+        ),
+        pytest.param(
+            True,
+            [("skill.loaded", {"name": "demo"}), ("skill.unloaded", {"name": "demo"})],
+            None,
+            id="unloaded-skill",
+        ),
+        pytest.param(
+            True, [("skill.unloaded", {"name": "demo"})], None, id="unload-without-load"
+        ),
+        pytest.param(
+            True,
+            [("skill.unloaded", {"name": "demo"}), ("skill.loaded", {"name": "other"})],
+            "other",
+            id="load-after-unload",
+        ),
+        pytest.param(
+            True,
+            [
+                ("skill.loaded", {"name": "demo"}),
+                ("skill.unloaded", {"name": "demo"}),
+                ("skill.loaded", {"name": "demo"}),
+            ],
+            "demo",
+            id="load-unload-reload",
+        ),
     ],
 )
-def test_active_skill_derives_from_newest_skill_loaded_event(
+def test_active_skill_derives_from_newest_skill_event(
     with_registry: bool,
-    payloads: list[dict[str, object]],
+    events: list[tuple[str, dict[str, object]]],
     expected: str | None,
     data_dir: Path,
     workspace: Path,
@@ -677,8 +740,8 @@ def test_active_skill_derives_from_newest_skill_loaded_event(
     if with_registry:
         registry = _skill_registry(workspace / "skills")
         _skill_registry(workspace / "skills", name="other")
-    for payload in payloads:
-        repository.append_event(session, "skill.loaded", payload)
+    for kind, payload in events:
+        repository.append_event(session, kind, payload)
     repository.append_event(session, "objective", {"content": "not a skill event"})
     orchestrator = _orchestrator(repository, workspace, [], skills=registry)
 
@@ -1059,7 +1122,7 @@ def test_compaction_failure_fails_objective_and_persists_error(
     data_dir: Path,
     workspace: Path,
 ) -> None:
-    class FailingAdapter:
+    class FailingAdapter(ModelAdapter):
         def __init__(self) -> None:
             self.calls = 0
 
@@ -1237,7 +1300,7 @@ def test_orchestrator_has_no_concrete_provider_dependency() -> None:
     assert ChatMessage(role="user", content="provider neutral").role == "user"
 
 
-class _EchoTool:
+class _EchoTool(Tool):
     """A tool that exists only in the registry: the orchestrator knows nothing of it."""
 
     def __init__(self, *, requires_approval: bool = False) -> None:
