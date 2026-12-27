@@ -1738,3 +1738,45 @@ def test_tools_command_prints_the_same_rows_as_the_cli(
     assert "built-in" in shell_row
     assert "Run any shell command" in shell_row
     assert "Usage: /tools" in output
+
+
+
+def test_the_chat_closes_the_tools_on_exit(data_dir: Path, workspace: Path) -> None:
+    from fonck_agent.models.base import ToolDefinition
+    from fonck_agent.tools.base import Tool, ToolOutcome
+    from fonck_agent.tools.registry import ToolRegistry
+
+    closers: list[str] = []
+
+    class ClosableTool(Tool):
+        definition = ToolDefinition(
+            name="closable",
+            description="Holds a resource the chat must release.",
+            parameters={"type": "object", "properties": {}},
+        )
+
+        def execute(self, call: ToolCall, context: object) -> ToolOutcome:
+            return ToolOutcome(content="")
+
+        def close(self) -> None:
+            closers.append("closed")
+
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    registry = ToolRegistry()
+    registry.register(ClosableTool())
+    orchestrator = AgentOrchestrator(
+        model=FakeModelAdapter([]),
+        repository=repository,
+        tools=registry,
+    )
+    chat = ChatInterface(
+        repository=repository,
+        orchestrator=orchestrator,
+        input_fn=scripted_input(iter(["/exit"])),
+        output=lambda message: None,
+    )
+
+    chat.run(session)
+
+    assert closers == ["closed"]

@@ -56,6 +56,14 @@ def test_load_settings_reads_trusted_roots_and_defaults(
     assert settings.auto_compaction is True
     assert settings.compaction_threshold_percent == 80
     assert settings.compaction_keep_recent_messages == 4
+    assert settings.browser_headless is True
+    assert settings.browser_timeout_seconds == 30
+    assert settings.browser_output_limit_chars == 20_000
+    assert settings.browser_trusted_hosts == ()
+    assert settings.browser_crawl_max_pages == 5
+    assert settings.browser_crawl_delay_seconds == 1
+    assert settings.browser_respect_robots is True
+    assert settings.browser_login_timeout_seconds == 120
 
 
 def test_api_key_is_required_for_deepseek(
@@ -155,6 +163,16 @@ def test_load_settings_reads_compaction_overrides(
         ("compaction_threshold_percent", "101"),
         ("compaction_threshold_percent", '"80"'),
         ("compaction_keep_recent_messages", "0"),
+        ("browser_headless", '"yes"'),
+        ("browser_timeout_seconds", "0"),
+        ("browser_output_limit_chars", "0"),
+        ("browser_trusted_hosts", '"example.com"'),
+        ("browser_trusted_hosts", '[""]'),
+        ("browser_trusted_hosts", "[1]"),
+        ("browser_crawl_max_pages", "0"),
+        ("browser_crawl_delay_seconds", "-1"),
+        ("browser_respect_robots", '"true"'),
+        ("browser_login_timeout_seconds", "-5"),
     ],
 )
 def test_invalid_settings_are_rejected(
@@ -213,6 +231,41 @@ def test_file_config_overrides_limits(
     assert settings.loop_repetition_limit == 4
     assert settings.shell_timeout_seconds == 10
     assert settings.shell_output_limit_bytes == 1024
+
+
+def test_file_config_reads_browser_limits(
+    config_file: Path,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    _write_llm_config(data_dir)
+    config_file.write_text(
+        "\n".join(
+            [
+                f"trusted_roots = [{json.dumps(str(workspace))}]",
+                "browser_headless = false",
+                "browser_timeout_seconds = 12.5",
+                "browser_output_limit_chars = 4096",
+                'browser_trusted_hosts = ["Example.COM", "docs.example.org"]',
+                "browser_crawl_max_pages = 2",
+                "browser_crawl_delay_seconds = 0",
+                "browser_respect_robots = false",
+                "browser_login_timeout_seconds = 45",
+            ]
+        )
+        + "\n"
+    )
+
+    settings = load_settings(workspace=workspace, require_api_key=False)
+
+    assert settings.browser_headless is False
+    assert settings.browser_timeout_seconds == 12.5
+    assert settings.browser_output_limit_chars == 4096
+    assert settings.browser_trusted_hosts == ("example.com", "docs.example.org")
+    assert settings.browser_crawl_max_pages == 2
+    assert settings.browser_crawl_delay_seconds == 0
+    assert settings.browser_respect_robots is False
+    assert settings.browser_login_timeout_seconds == 45
 
 
 def test_load_settings_uses_llm_config_provider_and_model(

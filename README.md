@@ -52,6 +52,7 @@ Options:
 |---|---|
 | `--from <path-or-url>` | Install from a local checkout or any git URL instead of GitHub `main`. `--from .` installs the checkout that contains the script, so it is rejected when the script is piped into `bash` (there is no checkout behind a pipe) |
 | `--ssh` | Install from `git+ssh://git@github.com/alejo-ck/FonckAgent` instead of the HTTPS source, which needs a GitHub SSH key. Cannot be combined with `--from` |
+| `--with-browser` | Also install the browser extra (Playwright, protego, httpx) and download Chromium for the `browser` and `crawl` tools |
 | `--no-verify` | Skip the post-install verification commands |
 | `--help` | Show the installer's usage |
 
@@ -321,9 +322,9 @@ A successful `/load-skill` does not stop at loading: it immediately submits an o
 
 ## Tools
 
-Every capability the model can call is a tool registered in one registry: the built-ins (`shell` and
-`load_skill`, registered first at start-up) plus any tool you drop into `<data_dir>/tools/` (default
-`~/.fonck/tools/`). The built-ins are registered into that same registry like any other tool, so
+Every capability the model can call is a tool registered in one registry: the built-ins (`shell`,
+`load_skill`, `browser` and `crawl`, registered first at start-up) plus any tool you drop into
+`<data_dir>/tools/` (default `~/.fonck/tools/`). The built-ins are registered into that same registry like any other tool, so
 nothing downstream can tell them apart. The orchestrator dispatches through the registry, so adding a
 tool never means editing the core loop.
 
@@ -392,12 +393,103 @@ The contract:
   built-in shell approval.
 - Tools must not import the orchestrator; `context` carries the session, the workspace, the approval
   decision, and the progress reporter, and nothing else.
+- A module that needs a package declares it in a top-level `DEPENDENCIES` list of requirement strings:
+
+  ```python
+  DEPENDENCIES = ["httpx>=0.27", "beautifulsoup4"]
+  ```
+
+  Before the module is imported, `fonck` installs whatever is not already importable into the
+  interpreter running it with `uv pip install --python <interpreter>`, printing the install line on
+  stderr. A module whose install fails is skipped with one warning, and a `DEPENDENCIES` that is not a
+  plain list of strings is reported the same way; a module without the name behaves exactly as before.
 
 Discovery tolerates mistakes: a module that fails to import, has no callable `register`, registers a
 class that does not subclass `Tool`, or registers a name that is already taken is skipped with a
 warning on stderr, and `fonck` starts normally.
 
 Tools are local modules only — distribution through installed Python entry points is not available yet.
+
+## Browser
+
+The `browser` and `crawl` tools let the agent read web pages and walk a site. Both are registered on
+every install, but the browser process only starts the first time a page is actually opened, so a
+plain install still starts, lists its tools, and runs the shell tool without Playwright.
+
+Install the browser dependencies (Playwright, protego, and httpx) with the installer, from a
+checkout, or straight from PyPI:
+
+```bash
+scripts/install.sh --with-browser          # installed CLI, plus Chromium (~100 MB) and
+                                           # Playwright, protego, and httpx
+uv sync --extra browser                    # checkout
+uv run playwright install chromium
+uv tool install --force \
+  --with playwright --with protego --with httpx \
+  git+https://github.com/alejo-ck/FonckAgent   # the command the flag expands to
+```
+
+Without them, `browser` and `crawl` answer with the install hint instead of failing the run.
+
+### Browser configuration
+
+All keys go in `~/.fonck/config.toml`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `browser_headless` | `true` | Run Chromium headless; a sign-in wall switches to a visible window |
+| `browser_timeout_seconds` | `30` | Default timeout for one navigation, click, or type action |
+| `browser_output_limit_chars` | `20000` | Character cap on the readable content of one page |
+| `browser_trusted_hosts` | `[]` | Hosts the agent may visit without asking, for example `["docs.python.org", "example.com"]` |
+| `browser_crawl_max_pages` | `5` | Hard cap on pages per `crawl`, whatever the model asks for |
+| `browser_crawl_delay_seconds` | `1.0` | Floor for the delay between two requests to one origin |
+| `browser_respect_robots` | `true` | Honour `robots.txt`; set to `false` only for a site you are allowed to crawl |
+| `browser_login_timeout_seconds` | `120` | How long a headed sign-in may take before the call fails |
+
+### Trusted hosts and approval
+
+Navigating to a host that is not in `browser_trusted_hosts` pauses the objective with an approval
+prompt showing the action and the URL, like any other guarded tool: the answer is remembered for that
+session, and denying it returns an error to the model instead of navigating. A `crawl` asks once, for
+its start URL, and then stays on that host unless another host is trusted.
+
+### robots.txt and honest identification
+
+Every navigation goes through the same `RobotsPolicy`: `robots.txt` is fetched per origin with the
+agent's own User-Agent (`FonckAgent/<version> (+https://github.com/alejo-ck/FonckAgent)`), parsed with
+the RFC 9309 rules, and cached (24 hours for a parsed or 4xx result, five minutes for a server error).
+A 5xx, a timeout, or another transport failure fails closed — the origin is treated as `Disallow: /`
+for those five minutes — and a disallowed URL comes back to the model as an error naming the
+`robots.txt` that refused it. `Crawl-delay` is honoured, with `browser_crawl_delay_seconds` as the
+floor. Set `browser_respect_robots = false` only for a site you are entitled to crawl.
+
+### The browser tool
+
+`browser` controls one page at a time: `open` navigates to a URL and returns its readable content,
+`click` and `type` act on the current page and return the refreshed content, `extract` re-reads it,
+`links` lists its outgoing links, and `close` shuts the browser down. Every result carries the final
+URL, the HTTP status, the title, and the content, capped at `browser_output_limit_chars` and rendered
+in the usual collapsible output box. The audit ledger records one `browser.result` event per call —
+action, URL, status, title, size, robots outcome, whether the window was headed, and the approval
+decision — never the page body.
+
+### Sign-in walls
+
+When a page answers `401`/`403` or shows a password field, the agent does not try to guess
+credentials: it relaunches Chromium with a visible window, prints "login required — a browser window
+opened; complete the sign-in", and polls until the password field disappears or
+`browser_login_timeout_seconds` runs out. Cookies carry over, so the completed sign-in is reused for
+the rest of the session.
+
+### The crawl tool
+
+`crawl` reads several pages of one site breadth-first: `url` is required, and `max_pages`, `max_depth`,
+`same_host`, and `include_links` are optional. Each candidate URL is checked against `robots.txt`,
+requests to one origin are spaced by the polite delay, a page that fails to load is skipped instead of
+failing the crawl, and a `429`/`503` stops that origin for the rest of the walk with the server's
+`Retry-After` reported. Links that are duplicates, deeper than `max_depth`, on another host without
+being trusted, or beyond the page cap are counted in `skip_counts` with their reason, so the model can
+see what it did not read and why.
 
 ## Context compaction
 
@@ -494,6 +586,14 @@ Run live DeepSeek integration tests only with an API key and explicit opt-in:
 uv run pytest --run-deepseek -q tests/integration -m deepseek
 ```
 
+Run the real-browser integration tests only with Playwright installed and explicit opt-in:
+
+```bash
+uv sync --extra browser
+uv run playwright install chromium
+uv run pytest --run-browser -q tests/integration -m browser
+```
+
 The live tests use the configured model and temporary trusted workspaces. The deterministic integration workflow writes, compiles, tests, and runs a small Python program, then resumes its session without replaying shell results.
 
 ## Troubleshooting
@@ -514,8 +614,8 @@ The live tests use the configured model and temporary trusted workspaces. The de
 ## M1 limitations
 
 M1 supports one configured provider and the shell tool. Everything the model can call now goes
-through the tool registry described in [Tools](#tools) — the built-ins (`shell`, `load_skill`) and
-any local module in `~/.fonck/tools/` — but tools still reach the machine only through the shell and
-the approval model above; there is no sandboxing yet. Multi-provider support, Playwright browser automation, Knowledge Memory, autonomous scheduling, stock trading, evaluation workflows, domain extension kits, Windows support, and stronger OS-level sandboxing are deferred to later work.
+through the tool registry described in [Tools](#tools) — the built-ins (`shell`, `load_skill`,
+`browser`, `crawl`) and any local module in `~/.fonck/tools/` — but tools still reach the machine only
+through the shell, the browser, and the approval model above; there is no sandboxing yet. Multi-provider support, Knowledge Memory, autonomous scheduling, stock trading, evaluation workflows, domain extension kits, Windows support, and stronger OS-level sandboxing are deferred to later work.
 
 Platform support today: macOS is the supported platform and the only one the CLI installer accepts. Linux is unverified (a checkout run with `uv run fonck` may work, but nothing is tested or guaranteed there). Windows is not available yet — it is tracked as milestone M6. Running from a checkout with `uv run fonck` remains the supported development workflow on macOS.

@@ -26,6 +26,10 @@ Options:
   --ssh                 Install from git+ssh://git@github.com/alejo-ck/FonckAgent
                         instead of the HTTPS source (needs a GitHub SSH key).
                         Cannot be combined with --from.
+  --with-browser        Also install the browser extra (playwright, protego,
+                        httpx) and download Chromium for the `browser` and
+                        `crawl` tools. Adds a few hundred megabytes and needs a
+                        network connection.
   --no-verify           Skip the post-install verification commands.
   -h, --help            Show this message.
 
@@ -37,6 +41,7 @@ USAGE
 source_spec=""
 use_ssh=0
 verify=1
+with_browser=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -51,6 +56,10 @@ while [ $# -gt 0 ]; do
       ;;
     --ssh)
       use_ssh=1
+      shift
+      ;;
+    --with-browser)
+      with_browser=1
       shift
       ;;
     --no-verify)
@@ -112,7 +121,20 @@ if [ "$source_spec" = "." ] || [ "$source_spec" = "./" ]; then
 fi
 
 echo "Installing $PACKAGE from $source_spec"
-uv tool install --force "$source_spec"
+if [ "$with_browser" -eq 1 ]; then
+  uv tool install --force \
+    --with playwright --with protego --with httpx \
+    "$source_spec"
+  echo "Downloading Chromium for the browser tools"
+  tool_python="$(uv tool dir)/fonck-agent/bin/python"
+  if [ -x "$tool_python" ]; then
+    "$tool_python" -m playwright install chromium
+  else
+    uv tool run --from playwright playwright install chromium
+  fi
+else
+  uv tool install --force "$source_spec"
+fi
 
 bin_dir="$(uv tool dir --bin)"
 case ":$PATH:" in
@@ -136,9 +158,16 @@ if [ "$verify" -eq 1 ]; then
     exit 1
   fi
   warnings=0
-  for args in "--version" "--help" "models show"; do
+  verify_list="--version
+--help
+models show"
+  if [ "$with_browser" -eq 1 ]; then
+    verify_list="$verify_list
+tools"
+  fi
+  while IFS= read -r args; do
     # shellcheck disable=SC2086
-    if (cd "$verify_dir" && FONCK_NO_AUTO_UPDATE=1 "$installed" $args >/dev/null); then
+    if (cd "$verify_dir" && FONCK_NO_AUTO_UPDATE=1 "$installed" $args >/dev/null </dev/null); then
       echo "  ok: $installed $args"
       continue
     fi
@@ -148,7 +177,9 @@ if [ "$verify" -eq 1 ]; then
     fi
     warnings=$((warnings + 1))
     echo "  warning: $installed $args exited non-zero" >&2
-  done
+  done <<EOF
+$verify_list
+EOF
   if [ "$warnings" -gt 0 ]; then
     echo "  The installed CLI works, but some checks need a configured model provider."
     echo "  Configure one with: fonck models add PROVIDER BASE_URL MODEL"

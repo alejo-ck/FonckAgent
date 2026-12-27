@@ -27,8 +27,16 @@ from fonck_agent.sessions.repository import (
     SQLiteSessionRepository,
 )
 from fonck_agent.skills import SkillRegistry
+from fonck_agent.tools.browser import (
+    BrowserBackend,
+    BrowserBackendFactory,
+    BrowserToolAdapter,
+    CrawlToolAdapter,
+    PlaywrightBackend,
+)
 from fonck_agent.tools.discovery import discover_tools
 from fonck_agent.tools.registry import ToolRegistry, format_tools
+from fonck_agent.tools.robots import RobotsPolicy, deferred_httpx_fetcher
 from fonck_agent.tools.shell import ShellTool, ShellToolAdapter
 from fonck_agent.tools.skills import SkillToolAdapter
 from fonck_agent.ui import create_presenter
@@ -65,6 +73,28 @@ def _build_shell_tool(settings: Settings) -> ShellTool:
     )
 
 
+def _browser_factory(settings: Settings) -> BrowserBackendFactory:
+    """A factory building a lazy Chromium backend; one per browser tool."""
+
+    def factory() -> BrowserBackend:
+        return PlaywrightBackend(headless=settings.browser_headless)
+
+    return factory
+
+
+def _browser_tools(settings: Settings) -> tuple[BrowserToolAdapter, CrawlToolAdapter]:
+    """The two browser tools, sharing one robots cache and the polite delay."""
+    robots = RobotsPolicy(
+        deferred_httpx_fetcher(),
+        default_delay=settings.browser_crawl_delay_seconds,
+    )
+    factory = _browser_factory(settings)
+    return (
+        BrowserToolAdapter(settings, backend_factory=factory, robots=robots),
+        CrawlToolAdapter(settings, backend_factory=factory, robots=robots),
+    )
+
+
 def build_tools(
     settings: Settings,
     shell: ShellTool | None = None,
@@ -76,6 +106,8 @@ def build_tools(
     skill_registry = skills if skills is not None else build_skill_registry(settings)
     registry.register(ShellToolAdapter(shell_tool))
     registry.register(SkillToolAdapter(skill_registry))
+    for tool in _browser_tools(settings):
+        registry.register(tool)
     for warning in discover_tools(settings.tools_dir, registry):
         typer.echo(warning, err=True)
     return registry
