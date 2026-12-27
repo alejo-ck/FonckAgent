@@ -1,11 +1,12 @@
 """Slash commands the chat prompt accepts, declared once for both the help text and completion."""
 
-from dataclasses import dataclass
+from pydantic import BaseModel, ConfigDict
 
 
-@dataclass(frozen=True, slots=True)
-class Command:
+class Command(BaseModel):
     """One slash command: its name as typed, its usage, and what it does."""
+
+    model_config = ConfigDict(frozen=True)
 
     name: str
     usage: str
@@ -18,26 +19,40 @@ class Command:
 
 
 COMMANDS: tuple[Command, ...] = (
-    Command("/sessions", "/sessions", "List saved sessions"),
-    Command("/resume", "/resume SESSION_ID", "Resume a saved session", takes_arguments=True),
+    Command(name="/sessions", usage="/sessions", description="List saved sessions"),
     Command(
-        "/models",
-        "/models select PROVIDER MODEL",
-        "Select the active LLM provider and model",
+        name="/resume",
+        usage="/resume SESSION_ID",
+        description="Resume a saved session",
         takes_arguments=True,
     ),
-    Command("/skills", "/skills", "List available skills"),
     Command(
-        "/load-skill",
-        "/load-skill",
-        "Select a skill and start applying it (its instructions become binding)",
+        name="/models",
+        usage="/models select PROVIDER MODEL",
+        description="Select the active LLM provider and model",
         takes_arguments=True,
     ),
-    Command("/tools", "/tools", "List the tools the agent can call"),
-    Command("/compact", "/compact", "Compact conversation context now"),
-    Command("/clear", "/clear", "Start a new session (old session stays resumable)"),
-    Command("/help", "/help", "Show this help"),
-    Command("/exit", "/exit", "Save and exit"),
+    Command(name="/skills", usage="/skills", description="List available skills"),
+    Command(
+        name="/load-skill",
+        usage="/load-skill",
+        description="Select a skill and start applying it (its instructions become binding)",
+        takes_arguments=True,
+    ),
+    Command(
+        name="/unload-skill",
+        usage="/unload-skill",
+        description="Deactivate the active skill so its instructions stop being binding",
+    ),
+    Command(name="/tools", usage="/tools", description="List the tools the agent can call"),
+    Command(name="/compact", usage="/compact", description="Compact conversation context now"),
+    Command(
+        name="/clear",
+        usage="/clear",
+        description="Start a new session (old session stays resumable)",
+    ),
+    Command(name="/help", usage="/help", description="Show this help"),
+    Command(name="/exit", usage="/exit", description="Save and exit"),
 )
 
 

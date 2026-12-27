@@ -1,5 +1,6 @@
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+
+from pydantic import BaseModel, ConfigDict
 
 from fonck_agent.compaction import (
     CompactionError,
@@ -29,7 +30,6 @@ from fonck_agent.models.base import (
     ModelResponse,
     TokenUsage,
     ToolCall,
-    ToolDefinition,
 )
 from fonck_agent.sessions.models import Session, SessionStatus
 from fonck_agent.sessions.repository import SQLiteSessionRepository
@@ -51,21 +51,24 @@ SYSTEM_PROMPT = (
     "You are FonckAgent, a general-purpose coding and task assistant. "
     "Use the shell tool when local actions are needed, inspect results, and provide a concise final answer. "
     "A skill loaded in a session is binding: once a skill is loaded, follow its instructions "
-    "for every objective in that session."
+    "for every objective in that session, until another skill is loaded or the developer "
+    "deactivates it."
 )
-ACTIVE_SKILL_EVENT = "skill.loaded"
+_ACTIVE_SKILL_EVENT = "skill.loaded"
+SKILL_UNLOADED_EVENT = "skill.unloaded"
 ACTIVE_SKILL_HEADER = "Active skill:"
-ACTIVE_SKILL_BLOCK = (
+_ACTIVE_SKILL_BLOCK = (
     ACTIVE_SKILL_HEADER + " {name}\n"
     "Skill directory: {directory}\n"
-    "The developer loaded this skill for the remainder of this session. Its instructions are\n"
-    "binding: follow them for every objective, starting with the current one. Do not ask the\n"
-    "developer to restate them.\n"
+    "The developer loaded this skill and has not deactivated it. Its instructions are binding:\n"
+    "follow them for every objective, starting with the current one. Do not ask the developer\n"
+    "to restate them.\n"
     "\n"
     "{body}"
 )
-@dataclass(frozen=True, slots=True)
-class ProgressEvent:
+class ProgressEvent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     phase: str
     iteration: int
     max_iterations: int
@@ -73,8 +76,9 @@ class ProgressEvent:
     output: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
-class ObjectiveProgress:
+class ObjectiveProgress(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     iterations: int
     context_tokens: int
     context_limit_tokens: int
@@ -155,7 +159,7 @@ class AgentOrchestrator:
 
     def objective_progress(self, session: Session) -> ObjectiveProgress:
         return ObjectiveProgress(
-            iterations=objective_iterations(session),
+            iterations=_objective_iterations(session),
             context_tokens=estimate_context_tokens(session),
             context_limit_tokens=self.context_limit_tokens,
         )
@@ -200,7 +204,7 @@ class AgentOrchestrator:
         session: Session,
         progress_handler: ProgressHandler | None,
     ) -> ModelResponse:
-        iterations = objective_iterations(session)
+        iterations = _objective_iterations(session)
         if iterations >= self.max_iterations:
             self._fail(session, "Maximum model iterations exceeded")
             raise OrchestrationError("Maximum model iterations exceeded")
@@ -214,7 +218,7 @@ class AgentOrchestrator:
             iteration=iteration,
             message="requesting model response",
         )
-        response = self.model.generate(session.messages, self._tool_definitions())
+        response = self.model.generate(session.messages, self.tools.definitions())
         session.usage = _add_usage(session.usage, response.usage)
         session.messages.append(
             ChatMessage(
@@ -233,8 +237,8 @@ class AgentOrchestrator:
             "model.response",
             {
                 "content": response.content,
-                "tool_calls": [asdict(call) for call in response.tool_calls],
-                "usage": asdict(response.usage),
+                "tool_calls": [call.model_dump() for call in response.tool_calls],
+                "usage": response.usage.model_dump(),
             },
         )
         if not response.tool_calls:
@@ -422,10 +426,13 @@ class AgentOrchestrator:
         )
 
     def active_skill(self, session: Session) -> Skill | None:
+        """The skill the newest load/unload event leaves active, if any."""
         if self.skills is None:
             return None
         for event in reversed(session.events):
-            if event.kind != ACTIVE_SKILL_EVENT:
+            if event.kind == SKILL_UNLOADED_EVENT:
+                return None
+            if event.kind != _ACTIVE_SKILL_EVENT:
                 continue
             name = event.payload.get("name")
             if not isinstance(name, str) or not name.strip():
@@ -459,7 +466,7 @@ class AgentOrchestrator:
         skill = self.active_skill(session) if session is not None else None
         if skill is None:
             return prompt
-        block = ACTIVE_SKILL_BLOCK.format(
+        block = _ACTIVE_SKILL_BLOCK.format(
             name=skill.name,
             directory=skill.directory,
             body=skill.body.strip(),
@@ -480,9 +487,6 @@ class AgentOrchestrator:
         )
         return SYSTEM_PROMPT + "\n".join(lines)
 
-    def _tool_definitions(self) -> tuple[ToolDefinition, ...]:
-        return self.tools.definitions()
-
     def _emit(
         self,
         session: Session,
@@ -495,7 +499,7 @@ class AgentOrchestrator:
     ) -> None:
         if progress_handler is None:
             return
-        completed = objective_iterations(session)
+        completed = _objective_iterations(session)
         progress_handler(
             ProgressEvent(
                 phase=phase,
@@ -526,7 +530,7 @@ class AgentOrchestrator:
         self.repository.append_event(session, "error", {"message": message})
 
 
-def objective_iterations(session: Session) -> int:
+def _objective_iterations(session: Session) -> int:
     sequence = _objective_sequence(session)
     return sum(
         event.kind == "model.response" and (event.sequence or 0) > sequence
@@ -557,7 +561,7 @@ def _compaction_payload(result: CompactionResult) -> dict[str, object]:
         "replaced_messages": result.replaced_messages,
         "before_tokens": result.before_tokens,
         "after_tokens": result.after_tokens,
-        "usage": asdict(result.usage),
+        "usage": result.usage.model_dump(),
     }
 
 

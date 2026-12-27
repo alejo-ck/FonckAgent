@@ -3,12 +3,15 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from pydantic import BaseModel, ConfigDict
+
 from fonck_agent.commands import Command
 
 
-@dataclass(frozen=True, slots=True)
-class CompletionView:
+class CompletionView(BaseModel):
     """What the drop-down shows: the visible matches plus the highlighted one."""
+
+    model_config = ConfigDict(frozen=True)
 
     options: tuple[Command, ...]
     start: int
@@ -81,7 +84,12 @@ class CommandCompletion:
         size = max(1, size)
         start = max(0, min(self.index - size + 1, len(self.options) - size))
         end = min(len(self.options), start + size)
-        return CompletionView(tuple(self.options[start:end]), start, end, self.index)
+        return CompletionView(
+            options=tuple(self.options[start:end]),
+            start=start,
+            end=end,
+            index=self.index,
+        )
 
 
 def _command_token(buffer: str) -> str | None:

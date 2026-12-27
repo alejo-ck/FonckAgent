@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from pydantic import BaseModel, ConfigDict, Field
 
 from fonck_agent.models.base import (
     ChatMessage,
@@ -20,17 +20,18 @@ class CompactionError(RuntimeError):
     pass
 
 
-@dataclass(frozen=True, slots=True)
-class CompactionResult:
+class CompactionResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     compacted: bool
     replaced_messages: int = 0
     before_tokens: int = 0
     after_tokens: int = 0
     summary: str = ""
-    usage: TokenUsage = field(default_factory=TokenUsage)
+    usage: TokenUsage = Field(default_factory=TokenUsage)
 
 
-def estimate_messages_tokens(messages: list[ChatMessage]) -> int:
+def _estimate_messages_tokens(messages: list[ChatMessage]) -> int:
     total = 0
     for message in messages:
         text = message.content or ""
@@ -45,8 +46,8 @@ def estimate_context_tokens(session: Session) -> int:
         if event.kind == "model.response":
             return _context_from_response_event(session, event.payload)
         if event.kind == "context.compacted":
-            return estimate_messages_tokens(session.messages)
-    return estimate_messages_tokens(session.messages)
+            return _estimate_messages_tokens(session.messages)
+    return _estimate_messages_tokens(session.messages)
 
 
 def needs_compaction(
@@ -94,7 +95,7 @@ def compact(
         compacted=True,
         replaced_messages=len(older),
         before_tokens=before_tokens,
-        after_tokens=estimate_messages_tokens(new_messages),
+        after_tokens=_estimate_messages_tokens(new_messages),
         summary=summary,
         usage=response.usage,
     )
@@ -103,11 +104,11 @@ def compact(
 def _context_from_response_event(session: Session, payload: dict[str, object]) -> int:
     usage = payload.get("usage", {})
     if not isinstance(usage, dict):
-        return estimate_messages_tokens(session.messages)
+        return _estimate_messages_tokens(session.messages)
     prompt = usage.get("prompt_tokens", 0)
     completion = usage.get("completion_tokens", 0)
     if not isinstance(prompt, int) or not isinstance(completion, int):
-        return estimate_messages_tokens(session.messages)
+        return _estimate_messages_tokens(session.messages)
     last_assistant = max(
         (
             index
@@ -117,7 +118,7 @@ def _context_from_response_event(session: Session, payload: dict[str, object]) -
         default=-1,
     )
     appended = session.messages[last_assistant + 1 :] if last_assistant >= 0 else session.messages
-    return prompt + completion + estimate_messages_tokens(appended)
+    return prompt + completion + _estimate_messages_tokens(appended)
 
 
 def _leading_system_count(messages: list[ChatMessage]) -> int:

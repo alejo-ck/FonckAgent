@@ -9,6 +9,7 @@ from fonck_agent.chat import SKILL_EXECUTION_PROMPT, ChatInterface, scripted_inp
 from fonck_agent.commands import COMMANDS
 from fonck_agent.models.base import (
     ChatMessage,
+    ModelAdapter,
     ModelProviderError,
     ModelResponse,
     TokenUsage,
@@ -18,8 +19,8 @@ from fonck_agent.models.fake import FakeModelAdapter
 from fonck_agent.orchestrator import AgentOrchestrator
 from fonck_agent.sessions.repository import SessionStorageError, SQLiteSessionRepository
 from fonck_agent.skills import SkillRegistry
-from fonck_agent.terminal import ConsoleAction
-from fonck_agent.ui import StatusSnapshot
+from fonck_agent.terminal import ConsoleAction, InteractiveConsole
+from fonck_agent.ui import ChatPresenter, StatusSnapshot
 
 
 def _skill_registry(root: Path, *, name: str = "demo") -> SkillRegistry:
@@ -170,7 +171,7 @@ def test_final_response_uses_presenter_final_hook(
 ) -> None:
     events: list[tuple[str, str]] = []
 
-    class FinalRecordingPresenter:
+    class FinalRecordingPresenter(ChatPresenter):
         def print(self, message: str) -> None:
             events.append(("print", message))
 
@@ -184,12 +185,6 @@ def test_final_response_uses_presenter_final_hook(
             events.append(("final", message))
 
         def update_status(self, snapshot: object) -> None:
-            pass
-
-        def suspend(self) -> None:
-            pass
-
-        def resume(self) -> None:
             pass
 
         def close(self) -> None:
@@ -225,7 +220,7 @@ def test_tool_activity_is_styled_and_its_output_lands_in_a_box(
     styled: list[tuple[str, str]] = []
     boxes: list[tuple[str, tuple[str, ...]]] = []
 
-    class BoxPresenter:
+    class BoxPresenter(ChatPresenter):
         def print(self, message: str) -> None:
             pass
 
@@ -239,12 +234,6 @@ def test_tool_activity_is_styled_and_its_output_lands_in_a_box(
             pass
 
         def update_status(self, snapshot: object) -> None:
-            pass
-
-        def suspend(self) -> None:
-            pass
-
-        def resume(self) -> None:
             pass
 
         def close(self) -> None:
@@ -291,7 +280,7 @@ def test_a_multiline_command_becomes_a_block_instead_of_transcript_rows(
     styled: list[str] = []
     boxes: list[tuple[str, tuple[str, ...]]] = []
 
-    class BoxPresenter:
+    class BoxPresenter(ChatPresenter):
         def print(self, message: str) -> None:
             pass
 
@@ -305,12 +294,6 @@ def test_a_multiline_command_becomes_a_block_instead_of_transcript_rows(
             pass
 
         def update_status(self, snapshot: object) -> None:
-            pass
-
-        def suspend(self) -> None:
-            pass
-
-        def resume(self) -> None:
             pass
 
         def close(self) -> None:
@@ -368,7 +351,7 @@ def test_prompt_suspends_presenter_while_reading_input(
 ) -> None:
     events: list[object] = []
 
-    class RecordingPresenter:
+    class RecordingPresenter(ChatPresenter):
         def print(self, message: str) -> None:
             events.append(("print", message))
 
@@ -377,6 +360,9 @@ def test_prompt_suspends_presenter_while_reading_input(
 
         def print_output(self, title: str, lines: object) -> None:
             events.append(("output", title))
+
+        def print_final(self, message: str) -> None:
+            self.print(message)
 
         def update_status(self, snapshot: object) -> None:
             events.append("status")
@@ -425,7 +411,7 @@ def test_provider_error_is_displayed_without_credentials(
     data_dir: Path,
     workspace: Path,
 ) -> None:
-    class BrokenAdapter:
+    class BrokenAdapter(ModelAdapter):
         def generate(self, messages: object, tools: object = ()) -> ModelResponse:
             raise ModelProviderError("Provider unavailable")
 
@@ -720,6 +706,96 @@ def test_skills_command_marks_only_the_active_skill(
         assert "alpha (active) - Demo skill" not in output
 
 
+@pytest.mark.parametrize(
+    ("commands", "expected_line", "unloaded_events", "active_skill"),
+    [
+        pytest.param(
+            ["/unload-skill", "/skills", "Final objective", "/exit"],
+            "No active skill to unload.",
+            0,
+            None,
+            id="no-active-skill",
+        ),
+        pytest.param(
+            [
+                "/load-skill",
+                "2",
+                "/unload-skill",
+                "/skills",
+                "Final objective",
+                "/exit",
+            ],
+            'Skill "demo" is no longer binding. Use /skills to see the current state.',
+            1,
+            None,
+            id="active-skill-unloaded",
+        ),
+        pytest.param(
+            ["/unload-skill extra", "/skills", "Final objective", "/exit"],
+            "Usage: /unload-skill",
+            0,
+            None,
+            id="unexpected-argument",
+        ),
+        pytest.param(
+            ["/load-skill", "2", "/unload-skill", "/load-skill", "1", "/skills", "/exit"],
+            'Skill "demo" is no longer binding. Use /skills to see the current state.',
+            1,
+            "alpha",
+            id="unload-then-reload",
+        ),
+    ],
+)
+def test_unload_skill_command_drops_the_active_skill_block(
+    commands: list[str],
+    expected_line: str,
+    unloaded_events: int,
+    active_skill: str | None,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    _skill_registry(workspace / "skills", name="alpha")
+    registry = _skill_registry(workspace / "skills")
+    adapter = FakeModelAdapter(
+        [
+            ModelResponse(content="Skill acknowledged"),
+            ModelResponse(content="Skill acknowledged"),
+            ModelResponse(content="Objective complete"),
+        ]
+    )
+    output: list[str] = []
+    chat = ChatInterface(
+        repository=repository,
+        orchestrator=AgentOrchestrator(
+            model=adapter,
+            repository=repository,
+            tools=shell_tools(workspace, skills=registry),
+            skills=registry,
+        ),
+        input_fn=scripted_input(iter(commands)),
+        output=output.append,
+        skills=registry,
+    )
+
+    chat.run(session)
+
+    assert expected_line in output
+    unloaded = [event for event in session.events if event.kind == "skill.unloaded"]
+    assert len(unloaded) == unloaded_events
+    if unloaded:
+        assert unloaded[0].payload["name"] == "demo"
+    system_prompt = adapter.requests[-1][0][0].content or ""
+    if active_skill is None:
+        assert "Active skill:" not in system_prompt
+        assert not any("(active)" in line for line in output)
+    else:
+        assert f"Active skill: {active_skill}\n" in system_prompt
+        assert f"{active_skill} (active) - Demo skill" in output
+        assert "demo (active) - Demo skill" not in output
+
+
 def test_load_skill_command_prompts_for_numbered_skill(
     data_dir: Path,
     workspace: Path,
@@ -762,7 +838,7 @@ def test_load_skill_command_prompts_for_numbered_skill(
     assert "Select a skill by number (1-2, or 0 to cancel):" in prompts
     skill_dir = (workspace / "skills" / "demo").resolve()
     assert f'Skill "demo" loaded from {skill_dir}' in output
-    assert "Active skill: demo (binding until another skill is loaded or /clear)" in output
+    assert "Active skill: demo (binding until another skill is loaded or /unload-skill)" in output
     skill_events = [event for event in session.events if event.kind == "skill.loaded"]
     assert len(skill_events) == 1
     assert skill_events[0].payload == {
@@ -967,7 +1043,7 @@ def test_compact_command_errors_leave_session_unchanged(
     data_dir: Path,
     workspace: Path,
 ) -> None:
-    class BrokenAdapter:
+    class BrokenAdapter(ModelAdapter):
         def generate(self, messages: object, tools: object = ()) -> ModelResponse:
             raise ModelProviderError("Provider unavailable")
 
@@ -1054,7 +1130,7 @@ def test_auto_compaction_renders_progress_and_status_updates(
 MULTILINE_PROMPT = "Second objective\nwith a newline"
 
 
-class _BlockingAdapter:
+class _BlockingAdapter(ModelAdapter):
     def __init__(self) -> None:
         self.started = threading.Event()
         self.release = threading.Event()
@@ -1072,7 +1148,7 @@ class _BlockingAdapter:
         )
 
 
-class _QueueConsole:
+class _QueueConsole(InteractiveConsole):
     def __init__(
         self,
         adapter: object,
@@ -1135,29 +1211,14 @@ class _QueueConsole:
     def print(self, message: str) -> None:
         self.messages.append(message)
 
-    def print_styled(self, message: str, *, kind: str = "") -> None:
-        self.messages.append(message)
+    def print_final(self, message: str) -> None:
+        self.print(message)
 
     def print_output(self, title: str, lines: object) -> None:
         self.outputs.append(title)
 
-    def print_skill(
-        self,
-        name: str,
-        description: str,
-        *,
-        prefix: str = "",
-    ) -> None:
-        self.messages.append(f"{prefix}{name} - {description}")
-
     def update_status(self, snapshot: object) -> None:
         self.statuses.append(snapshot)
-
-    def suspend(self) -> None:
-        pass
-
-    def resume(self) -> None:
-        pass
 
     def close(self) -> None:
         self.closed = True
@@ -1314,7 +1375,7 @@ def test_interactive_mode_clears_queued_prompts(data_dir: Path) -> None:
     assert console.closed is True
 
 
-class _ScriptedConsole:
+class _ScriptedConsole(InteractiveConsole):
     def __init__(
         self,
         actions: list[ConsoleAction],
@@ -1356,28 +1417,13 @@ class _ScriptedConsole:
     def print(self, message: str) -> None:
         self.messages.append(message)
 
-    def print_styled(self, message: str, *, kind: str = "") -> None:
-        self.messages.append(message)
+    def print_final(self, message: str) -> None:
+        self.print(message)
 
     def print_output(self, title: str, lines: object) -> None:
         self.outputs.append(title)
 
-    def print_skill(
-        self,
-        name: str,
-        description: str,
-        *,
-        prefix: str = "",
-    ) -> None:
-        self.messages.append(f"{prefix}{name} - {description}")
-
     def update_status(self, snapshot: object) -> None:
-        pass
-
-    def suspend(self) -> None:
-        pass
-
-    def resume(self) -> None:
         pass
 
     def close(self) -> None:
@@ -1561,14 +1607,8 @@ def test_status_snapshots_carry_the_step_the_agent_is_on(
 ) -> None:
     snapshots: list[StatusSnapshot] = []
 
-    class SnapshotPresenter:
+    class SnapshotPresenter(ChatPresenter):
         def print(self, message: str) -> None:
-            pass
-
-        def print_styled(self, message: str, *, kind: str = "") -> None:
-            pass
-
-        def print_output(self, title: str, lines: object) -> None:
             pass
 
         def print_final(self, message: str) -> None:
@@ -1576,12 +1616,6 @@ def test_status_snapshots_carry_the_step_the_agent_is_on(
 
         def update_status(self, snapshot: StatusSnapshot) -> None:
             snapshots.append(snapshot)
-
-        def suspend(self) -> None:
-            pass
-
-        def resume(self) -> None:
-            pass
 
         def close(self) -> None:
             pass
@@ -1630,14 +1664,8 @@ def test_a_failing_model_step_does_not_stay_on_screen(
 ) -> None:
     steps: list[str] = []
 
-    class StepPresenter:
+    class StepPresenter(ChatPresenter):
         def print(self, message: str) -> None:
-            pass
-
-        def print_styled(self, message: str, *, kind: str = "") -> None:
-            pass
-
-        def print_output(self, title: str, lines: object) -> None:
             pass
 
         def print_final(self, message: str) -> None:
@@ -1646,16 +1674,10 @@ def test_a_failing_model_step_does_not_stay_on_screen(
         def update_status(self, snapshot: StatusSnapshot) -> None:
             steps.append(snapshot.step)
 
-        def suspend(self) -> None:
-            pass
-
-        def resume(self) -> None:
-            pass
-
         def close(self) -> None:
             pass
 
-    class BrokenAdapter:
+    class BrokenAdapter(ModelAdapter):
         def generate(self, messages: object, tools: object = ()) -> ModelResponse:
             raise ModelProviderError("boom")
 

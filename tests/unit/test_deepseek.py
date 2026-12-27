@@ -139,15 +139,37 @@ def test_provider_errors_do_not_leak_credentials() -> None:
     assert "secret-key" not in str(caught.value)
 
 
-def test_invalid_tool_arguments_are_rejected() -> None:
-    raw_call = SimpleNamespace(
-        id="call-1",
-        function=SimpleNamespace(name="shell", arguments="not-json"),
-    )
+@pytest.mark.parametrize(
+    ("raw_call", "expected"),
+    [
+        (
+            SimpleNamespace(
+                id="call-1",
+                function=SimpleNamespace(name="shell", arguments="not-json"),
+            ),
+            "invalid tool arguments",
+        ),
+        (
+            SimpleNamespace(
+                id="call-1",
+                function=SimpleNamespace(name="shell", arguments="[1, 2]"),
+            ),
+            "must be a JSON object",
+        ),
+        (
+            SimpleNamespace(
+                id=None,
+                function=SimpleNamespace(name="shell", arguments="{}"),
+            ),
+            "invalid tool call",
+        ),
+    ],
+)
+def test_invalid_tool_arguments_are_rejected(raw_call: Any, expected: str) -> None:
     client, _ = _client([_response(content="", tool_calls=[raw_call])])
     adapter = DeepSeekAdapter(api_key="secret", client=client)
 
-    with pytest.raises(ModelProviderError, match="invalid tool arguments"):
+    with pytest.raises(ModelProviderError, match=expected):
         adapter.generate([ChatMessage(role="user", content="Run something")])
 
 

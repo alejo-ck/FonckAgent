@@ -106,3 +106,28 @@ def test_unavailable_storage_is_explicit(tmp_path: Path) -> None:
 
     with pytest.raises(SessionStorageError):
         SQLiteSessionRepository(parent / "sessions.db")
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("status", "unknown"),
+        ("usage_json", "not-json"),
+        ("messages_json", '[{"role": "wizard"}]'),
+    ],
+)
+def test_corrupt_session_row_is_reported(
+    data_dir: Path,
+    workspace: Path,
+    column: str,
+    value: str,
+) -> None:
+    database = data_dir / "sessions.db"
+    session = SQLiteSessionRepository(database).create_session(workspace)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            f"UPDATE sessions SET {column} = ? WHERE id = ?", (value, session.id)
+        )
+
+    with pytest.raises(SessionStorageError, match="Stored session data is invalid"):
+        SQLiteSessionRepository(database).get_session(session.id)

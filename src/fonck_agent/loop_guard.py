@@ -1,13 +1,15 @@
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+
+from pydantic import BaseModel, ConfigDict
 
 ActionFingerprint = tuple[tuple[str, str], ...]
 ActionCycle = tuple[ActionFingerprint, ...]
 
 
-@dataclass(frozen=True, slots=True)
-class LoopDetection:
+class LoopDetection(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     cycle_length: int
     repetitions: int
     action: ActionCycle

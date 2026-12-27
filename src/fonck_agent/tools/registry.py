@@ -1,7 +1,6 @@
 """The tool registry: the single list of tools the model may call."""
 
 import re
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from fonck_agent.models.base import ToolDefinition
@@ -24,6 +23,10 @@ class ToolRegistry:
     _entries: dict[str, _Entry] = field(default_factory=dict)
 
     def register(self, tool: Tool, *, source: str = "built-in") -> None:
+        if not isinstance(tool, Tool):
+            raise ToolRegistrationError(
+                f"{type(tool).__name__} must subclass Tool"
+            )
         definition = _validated_definition(tool)
         name = definition.name
         if name in self._entries:
@@ -40,9 +43,6 @@ class ToolRegistry:
     def names(self) -> tuple[str, ...]:
         return tuple(self._entries)
 
-    def tools(self) -> tuple[Tool, ...]:
-        return tuple(entry.tool for entry in self._entries.values())
-
     def sources(self) -> dict[str, str]:
         return {name: entry.source for name, entry in self._entries.items()}
 
@@ -52,9 +52,6 @@ class ToolRegistry:
             (name, entry.source, entry.tool.definition.description)
             for name, entry in self._entries.items()
         ]
-
-    def __iter__(self) -> Iterator[Tool]:
-        return iter(self.tools())
 
     def __len__(self) -> int:
         return len(self._entries)

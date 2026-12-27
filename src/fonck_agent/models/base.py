@@ -1,34 +1,40 @@
+from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 
-Role = Literal["system", "user", "assistant", "tool"]
+from pydantic import BaseModel, ConfigDict, Field
+
+type Role = Literal["system", "user", "assistant", "tool"]
 
 
-@dataclass(frozen=True, slots=True)
-class ToolCall:
+class ToolCall(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     id: str
     name: str
     arguments: dict[str, Any]
 
 
-@dataclass(frozen=True, slots=True)
-class ToolDefinition:
+class ToolDefinition(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     name: str
     description: str
     parameters: dict[str, Any]
 
 
-@dataclass(frozen=True, slots=True)
-class ChatMessage:
+class ChatMessage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     role: Role
     content: str | None = None
     tool_call_id: str | None = None
     tool_calls: tuple[ToolCall, ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
-class TokenUsage:
+class TokenUsage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
@@ -48,15 +54,17 @@ class TokenUsage:
         return self.completion_tokens
 
 
-@dataclass(frozen=True, slots=True)
-class ModelResponse:
+class ModelResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     content: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
-    usage: TokenUsage = field(default_factory=TokenUsage)
+    usage: TokenUsage = Field(default_factory=TokenUsage)
     finish_reason: str | None = None
 
 
-class ModelAdapter(Protocol):
+class ModelAdapter(ABC):
+    @abstractmethod
     def generate(
         self,
         messages: Sequence[ChatMessage],

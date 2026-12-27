@@ -56,8 +56,6 @@ def test_load_settings_reads_trusted_roots_and_defaults(
     assert settings.auto_compaction is True
     assert settings.compaction_threshold_percent == 80
     assert settings.compaction_keep_recent_messages == 4
-    assert settings.auto_update is True
-    assert settings.self_update_timeout_seconds == 30.0
 
 
 def test_api_key_is_required_for_deepseek(
@@ -138,8 +136,6 @@ def test_load_settings_reads_compaction_overrides(
     assert settings.auto_compaction is False
     assert settings.compaction_threshold_percent == 70
     assert settings.compaction_keep_recent_messages == 6
-    assert settings.auto_update is False
-    assert settings.self_update_timeout_seconds == 5.0
 
 
 @pytest.mark.parametrize(

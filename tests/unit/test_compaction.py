@@ -12,6 +12,7 @@ from fonck_agent.compaction import (
 )
 from fonck_agent.models.base import (
     ChatMessage,
+    ModelAdapter,
     ModelProviderError,
     ModelResponse,
     TokenUsage,
@@ -226,7 +227,7 @@ def test_compact_returns_noop_when_nothing_to_compact() -> None:
         ]
     )
 
-    class CountingAdapter:
+    class CountingAdapter(ModelAdapter):
         calls = 0
 
         def generate(self, messages: object, tools: object = ()) -> ModelResponse:
@@ -245,7 +246,7 @@ def test_compact_returns_noop_when_nothing_to_compact() -> None:
 
 
 def test_compact_wraps_model_error_and_keeps_messages() -> None:
-    class BrokenAdapter:
+    class BrokenAdapter(ModelAdapter):
         def generate(self, messages: object, tools: object = ()) -> ModelResponse:
             raise ModelProviderError("Provider unavailable")
 

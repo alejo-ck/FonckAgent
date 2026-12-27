@@ -1,16 +1,16 @@
-import json
 import os
 import signal
 import subprocess
 import time
-from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+
+from pydantic import BaseModel, ConfigDict
 
 from fonck_agent.models.base import ToolCall, ToolDefinition
 from fonck_agent.policy import TrustedRootPolicy
 from fonck_agent.tools.base import (
     ApprovalRequest,
+    Tool,
     ToolContext,
     ToolEvent,
     ToolOutcome,
@@ -40,18 +40,20 @@ SHELL_TOOL_DEFINITION = ToolDefinition(
 )
 
 
-class ShellRequestError(ValueError):
+class _ShellRequestError(ValueError):
     pass
 
 
-@dataclass(frozen=True, slots=True)
-class ShellRequest:
+class ShellRequest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     command: str
     working_directory: Path
 
 
-@dataclass(frozen=True, slots=True)
-class ShellResult:
+class _ShellResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     command: str
     working_directory: Path
     status: str
@@ -65,13 +67,8 @@ class ShellResult:
     duration_seconds: float = 0
     error: str | None = None
 
-    def as_payload(self) -> dict[str, Any]:
-        payload = asdict(self)
-        payload["working_directory"] = str(self.working_directory)
-        return payload
-
     def model_content(self) -> str:
-        return json.dumps(self.as_payload(), ensure_ascii=False)
+        return self.model_dump_json()
 
 
 class ShellTool:
@@ -88,19 +85,19 @@ class ShellTool:
 
     def create_request(self, call: ToolCall, default_workspace: Path) -> ShellRequest:
         if call.name != SHELL_TOOL_DEFINITION.name:
-            raise ShellRequestError(f"Unsupported tool: {call.name}")
+            raise _ShellRequestError(f"Unsupported tool: {call.name}")
         command = call.arguments.get("command")
         if not isinstance(command, str) or not command.strip():
-            raise ShellRequestError("Shell command must be a non-empty string")
+            raise _ShellRequestError("Shell command must be a non-empty string")
         raw_directory = call.arguments.get("working_directory")
         if raw_directory is not None and not isinstance(raw_directory, str):
-            raise ShellRequestError("working_directory must be a string")
+            raise _ShellRequestError("working_directory must be a string")
         directory = Path(raw_directory) if raw_directory else default_workspace
         if not directory.is_absolute():
             directory = default_workspace / directory
         return ShellRequest(command=command, working_directory=directory.resolve())
 
-    def execute(self, request: ShellRequest, *, approved: bool | None = None) -> ShellResult:
+    def execute(self, request: ShellRequest, *, approved: bool | None = None) -> _ShellResult:
         decision = self.policy.evaluate(request.working_directory)
         approval = "auto" if decision.auto_approved else "required"
         if not decision.auto_approved and approved is None:
@@ -113,7 +110,7 @@ class ShellTool:
             )
         return self._run(request, approval)
 
-    def _run(self, request: ShellRequest, approval: str) -> ShellResult:
+    def _run(self, request: ShellRequest, approval: str) -> _ShellResult:
         started = time.monotonic()
         try:
             process = subprocess.Popen(
@@ -136,7 +133,7 @@ class ShellTool:
             stdout, stderr = process.communicate()
         stdout_text, stdout_truncated = self._bounded_output(stdout, self.output_limit_bytes)
         stderr_text, stderr_truncated = self._bounded_output(stderr, self.output_limit_bytes)
-        return ShellResult(
+        return _ShellResult(
             command=request.command,
             working_directory=request.working_directory,
             status="timeout" if timed_out else "completed",
@@ -158,8 +155,8 @@ class ShellTool:
         approval: str,
         *,
         error: str | None = None,
-    ) -> ShellResult:
-        return ShellResult(
+    ) -> _ShellResult:
+        return _ShellResult(
             command=request.command,
             working_directory=request.working_directory,
             status=status,
@@ -183,7 +180,7 @@ class ShellTool:
             process.kill()
 
 
-class ShellToolAdapter:
+class ShellToolAdapter(Tool):
     """The shell tool as the SDK sees it: definition plus an executable contract."""
 
     def __init__(self, shell: ShellTool) -> None:
@@ -196,7 +193,7 @@ class ShellToolAdapter:
     def execute(self, call: ToolCall, context: ToolContext) -> ToolOutcome:
         try:
             request = self.shell.create_request(call, context.workspace)
-        except ShellRequestError as exc:
+        except _ShellRequestError as exc:
             return ToolOutcome(
                 content=error_content(str(exc)),
                 message="shell rejected the request",
@@ -232,7 +229,7 @@ class ShellToolAdapter:
         )
 
     @staticmethod
-    def _outcome(result: ShellResult) -> str:
+    def _outcome(result: _ShellResult) -> str:
         status = f"exit {result.exit_code}" if result.exit_code is not None else result.status
         return f"{status}, {result.duration_seconds:.2f}s"
 
@@ -254,7 +251,7 @@ class ShellToolAdapter:
         return tuple(lines)
 
     @staticmethod
-    def _output_lines(result: ShellResult) -> tuple[str, ...]:
+    def _output_lines(result: _ShellResult) -> tuple[str, ...]:
         """Collect the console-friendly output lines of a finished shell command."""
         lines: list[str] = []
         if result.timed_out:
@@ -286,7 +283,7 @@ class ShellToolAdapter:
         return lines
 
     @staticmethod
-    def _result_event(request: ShellRequest, result: ShellResult) -> ToolEvent:
+    def _result_event(request: ShellRequest, result: _ShellResult) -> ToolEvent:
         """The ``shell.result`` audit record for a finished command."""
         return ToolEvent(
             kind="shell.result",
@@ -295,7 +292,7 @@ class ShellToolAdapter:
                     "command": request.command,
                     "working_directory": str(request.working_directory),
                 },
-                "result": result.as_payload(),
+                "result": result.model_dump(mode="json"),
             },
         )
 

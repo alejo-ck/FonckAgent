@@ -1,9 +1,10 @@
 import re
 import sys
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
-from typing import Protocol, TextIO
+from typing import TextIO
 
+from pydantic import BaseModel, ConfigDict, Field
 from rich.console import Console
 from rich.live import Live
 from rich.text import Text
@@ -22,7 +23,6 @@ OUTPUT_STYLE = "dim"
 OUTPUT_ANSI = "\x1b[2m"
 STATUS_STYLE = "bright_white on blue"
 STATUS_ANSI = "\x1b[97;44m"
-STATUS_SPINNER_STYLE = "bright_cyan"
 STATUS_SPINNER_ANSI = "\x1b[96m"
 ANSI_RESET = "\x1b[0m"
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -31,15 +31,16 @@ _STYLE_BY_KIND = {"tool": TOOL_CALL_STYLE}
 _ANSI_BY_KIND = {"tool": TOOL_CALL_ANSI}
 
 
-@dataclass(frozen=True, slots=True)
-class StatusSnapshot:
+class StatusSnapshot(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     session_id: str
     model_label: str
     iteration: int
     max_iterations: int
     context_tokens: int
     context_limit_tokens: int
-    session_usage: TokenUsage = field(default_factory=TokenUsage)
+    session_usage: TokenUsage = Field(default_factory=TokenUsage)
     version: str = ""
     phase: str = ""
     step: str = ""
@@ -156,10 +157,6 @@ def usage_percent(used: int, limit: int) -> int:
     return max(0, min(100, rounded))
 
 
-def _version_field(version: str) -> str:
-    return f" | fonck {version}" if version else ""
-
-
 def format_token_split(usage: TokenUsage) -> str:
     return (
         f"cached {usage.cached_input_tokens:,} | "
@@ -171,8 +168,9 @@ def format_token_split(usage: TokenUsage) -> str:
 def render_status(snapshot: StatusSnapshot) -> str:
     context_percent = usage_percent(snapshot.context_tokens, snapshot.context_limit_tokens)
     model_label = snapshot.model_label or "model"
+    version_field = f" | fonck {snapshot.version}" if snapshot.version else ""
     return (
-        f"session {snapshot.session_id}{_version_field(snapshot.version)} | {model_label} | "
+        f"session {snapshot.session_id}{version_field} | {model_label} | "
         f"iter {snapshot.iteration}/{snapshot.max_iterations} | "
         f"ctx {snapshot.context_tokens:,}/{snapshot.context_limit_tokens:,} "
         f"({context_percent}%) | "
@@ -220,44 +218,20 @@ def output_box_title(event: ProgressEvent) -> str:
     return f"{event.message} · {count} {unit}"
 
 
-class ChatPresenter(Protocol):
+class ChatPresenter(ABC):
+    """What the chat interface talks to; the plain fallbacks live here."""
+
+    @abstractmethod
     def print(self, message: str) -> None: ...
 
-    def print_styled(self, message: str, *, kind: str = "") -> None: ...
-
-    def print_output(self, title: str, lines: Sequence[str]) -> None: ...
-
+    @abstractmethod
     def print_final(self, message: str) -> None: ...
 
-    def print_skill(
-        self,
-        name: str,
-        description: str,
-        *,
-        prefix: str = "",
-    ) -> None: ...
-
+    @abstractmethod
     def update_status(self, snapshot: StatusSnapshot) -> None: ...
 
-    def suspend(self) -> None: ...
-
-    def resume(self) -> None: ...
-
+    @abstractmethod
     def close(self) -> None: ...
-
-
-class PlainPresenter:
-    def __init__(
-        self,
-        output: OutputFunction,
-        status_output: OutputFunction | None = None,
-    ) -> None:
-        self._output = output
-        self._status_output = status_output or output
-        self._latest: StatusSnapshot | None = None
-
-    def print(self, message: str) -> None:
-        self._output(message)
 
     def print_styled(self, message: str, *, kind: str = "") -> None:
         self.print(message)
@@ -266,9 +240,6 @@ class PlainPresenter:
         self.print(title)
         for line in lines:
             self.print(f"  {line}")
-
-    def print_final(self, message: str) -> None:
-        self.print(message)
 
     def print_skill(
         self,
@@ -279,25 +250,39 @@ class PlainPresenter:
     ) -> None:
         self.print(f"{prefix}{name} - {description}")
 
-    def update_status(self, snapshot: StatusSnapshot) -> None:
-        self._latest = snapshot
-        self._status_output(render_status(snapshot))
-
     def suspend(self) -> None:
         pass
 
     def resume(self) -> None:
         pass
 
+
+class PlainPresenter(ChatPresenter):
+    def __init__(
+        self,
+        output: OutputFunction,
+        status_output: OutputFunction | None = None,
+    ) -> None:
+        self._output = output
+        self._status_output = status_output or output
+
+    def print(self, message: str) -> None:
+        self._output(message)
+
+    def print_final(self, message: str) -> None:
+        self.print(message)
+
+    def update_status(self, snapshot: StatusSnapshot) -> None:
+        self._status_output(render_status(snapshot))
+
     def close(self) -> None:
         pass
 
 
-class RichPresenter:
+class RichPresenter(ChatPresenter):
     def __init__(self, stream: TextIO) -> None:
         self._console = Console(file=stream)
         self._live: Live | None = None
-        self._latest: StatusSnapshot | None = None
         self._suspended = False
 
     def print(self, message: str) -> None:
@@ -340,7 +325,6 @@ class RichPresenter:
             self._console.print(renderable)
 
     def update_status(self, snapshot: StatusSnapshot) -> None:
-        self._latest = snapshot
         if self._suspended:
             return
         width = getattr(self._console, "width", 0) or 0

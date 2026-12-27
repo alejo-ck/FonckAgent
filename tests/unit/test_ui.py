@@ -1,5 +1,4 @@
 import io
-from dataclasses import replace
 
 import pytest
 
@@ -113,7 +112,7 @@ def test_format_token_split_separates_cached_input_uncached_input_and_output(
     ],
 )
 def test_render_status_shows_version_only_when_known(version: str, expected_prefix: str) -> None:
-    snapshot = replace(_snapshot(), version=version)
+    snapshot = _snapshot().model_copy(update={"version": version})
 
     rendered = render_status(snapshot)
 

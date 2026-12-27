@@ -361,9 +361,9 @@ def test_build_tools_registers_built_ins_before_user_tools(
     (tools_dir / "aaa.py").write_text(
         (
             "from fonck_agent.models.base import ToolDefinition\n"
-            "from fonck_agent.tools.base import ToolOutcome\n"
+            "from fonck_agent.tools.base import Tool, ToolOutcome\n"
             "\n"
-            "class AaaTool:\n"
+            "class AaaTool(Tool):\n"
             "    definition = ToolDefinition(\n"
             "        name='aaa',\n"
             "        description='First user tool by filename.',\n"
@@ -400,9 +400,9 @@ def test_tools_command_lists_built_in_and_user_tools(
     (tools_dir / "echo.py").write_text(
         (
             "from fonck_agent.models.base import ToolDefinition\n"
-            "from fonck_agent.tools.base import ToolOutcome\n"
+            "from fonck_agent.tools.base import Tool, ToolOutcome\n"
             "\n"
-            "class EchoTool:\n"
+            "class EchoTool(Tool):\n"
             "    definition = ToolDefinition(\n"
             "        name='echo',\n"
             "        description='Echo a message.',\n"

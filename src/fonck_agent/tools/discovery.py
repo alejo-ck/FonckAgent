@@ -8,7 +8,7 @@ from pathlib import Path
 from fonck_agent.tools.base import Tool, ToolRegistrationError
 from fonck_agent.tools.registry import ToolRegistry
 
-MODULE_PREFIX = "_fonck_user_tool_"
+_MODULE_PREFIX = "_fonck_user_tool_"
 
 
 def discover_tools(directory: Path, registry: ToolRegistry) -> tuple[str, ...]:
@@ -26,7 +26,7 @@ def discover_tools(directory: Path, registry: ToolRegistry) -> tuple[str, ...]:
 
 
 def _load_module(path: Path, registry: ToolRegistry) -> str | None:
-    module_name = f"{MODULE_PREFIX}{path.stem}"
+    module_name = f"{_MODULE_PREFIX}{path.stem}"
     target = _SourceRegistry(registry, source=f"user:{path.name}")
     try:
         spec = importlib.util.spec_from_file_location(module_name, path)

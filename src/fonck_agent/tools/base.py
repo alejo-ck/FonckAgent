@@ -1,18 +1,21 @@
 """The tool SDK contract: what a tool is, what it receives, and what it returns."""
 
 import json
+from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+
+from pydantic import BaseModel, ConfigDict
 
 from fonck_agent.models.base import ToolCall, ToolDefinition
 from fonck_agent.sessions.models import Session
 
 
-@dataclass(frozen=True, slots=True)
-class ApprovalRequest:
+class ApprovalRequest(BaseModel):
     """What a tool asks the developer to approve, rendered as title plus detail lines."""
+
+    model_config = ConfigDict(frozen=True)
 
     tool: str
     title: str
@@ -22,9 +25,10 @@ class ApprovalRequest:
 ApprovalHandler = Callable[[ApprovalRequest], bool]
 
 
-@dataclass(frozen=True, slots=True)
-class ToolProgress:
+class ToolProgress(BaseModel):
     """A tool's progress report, forwarded by the orchestrator's progress handler."""
+
+    model_config = ConfigDict(frozen=True)
 
     phase: str
     message: str = ""
@@ -34,9 +38,10 @@ class ToolProgress:
 ProgressEmitter = Callable[[ToolProgress], None]
 
 
-@dataclass(frozen=True, slots=True)
-class ToolEvent:
+class ToolEvent(BaseModel):
     """An audit record a tool wants appended to the session ledger."""
+
+    model_config = ConfigDict(frozen=True)
 
     kind: str
     payload: dict[str, object]
@@ -70,9 +75,10 @@ class ToolContext:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class ToolOutcome:
+class ToolOutcome(BaseModel):
     """The result of one tool call: model content, progress text, and audit events."""
+
+    model_config = ConfigDict(frozen=True)
 
     content: str
     message: str = ""
@@ -85,7 +91,7 @@ class ToolOutcome:
         return self.approval is not None
 
 
-class Tool(Protocol):
+class Tool(ABC):
     """A callable capability the model can request.
 
     ``execute`` must have no side effects when it returns an outcome carrying an
@@ -94,17 +100,15 @@ class Tool(Protocol):
     """
 
     @property
+    @abstractmethod
     def definition(self) -> ToolDefinition: ...
 
+    @abstractmethod
     def execute(self, call: ToolCall, context: ToolContext) -> ToolOutcome: ...
 
 
 class ToolError(RuntimeError):
     """Base error for the tool SDK."""
-
-
-class ToolNotFoundError(ToolError):
-    pass
 
 
 class ToolRegistrationError(ToolError):

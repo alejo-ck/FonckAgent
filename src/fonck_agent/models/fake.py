@@ -2,12 +2,13 @@ from collections.abc import Iterable, Sequence
 
 from fonck_agent.models.base import (
     ChatMessage,
+    ModelAdapter,
     ModelResponse,
     ToolDefinition,
 )
 
 
-class FakeModelAdapter:
+class FakeModelAdapter(ModelAdapter):
     def __init__(self, responses: Iterable[ModelResponse]) -> None:
         self._responses = iter(responses)
         self.requests: list[tuple[tuple[ChatMessage, ...], tuple[ToolDefinition, ...]]] = []

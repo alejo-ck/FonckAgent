@@ -10,6 +10,7 @@ from fonck_agent.commands import COMMANDS, help_command_lines
 from fonck_agent.models.base import ChatMessage
 from fonck_agent.orchestrator import (
     ACTIVE_SKILL_HEADER,
+    SKILL_UNLOADED_EVENT,
     AgentOrchestrator,
     OrchestrationError,
     ProgressEvent,
@@ -26,6 +27,7 @@ from fonck_agent.tools.base import ApprovalRequest
 from fonck_agent.tools.registry import format_tools
 from fonck_agent.ui import (
     ChatPresenter,
+    OutputFunction,
     PlainPresenter,
     StatusSnapshot,
     format_progress,
@@ -36,7 +38,6 @@ from fonck_agent.ui import (
 )
 
 InputFunction = Callable[[str], str]
-OutputFunction = Callable[[str], None]
 
 SKILL_EXECUTION_PROMPT = (
     'The skill "{name}" is loaded and binding. Begin applying it now: start with whatever '
@@ -45,7 +46,7 @@ SKILL_EXECUTION_PROMPT = (
     "the skill. Do not restate the skill's instructions back to the developer."
 )
 
-HELP_FOOTER = """Any other input starts a new objective in the current session.
+_HELP_FOOTER = """Any other input starts a new objective in the current session.
 
 Input keys:
   Up / Down             Browse previous prompts
@@ -58,7 +59,7 @@ Input keys:
   Ctrl+C / Ctrl+D       Clear the queue while working; exit when idle on an empty prompt
 While an objective runs, keep typing and press Enter to queue prompts."""
 
-HELP_TEXT = "\n".join(["Commands:", *help_command_lines(), HELP_FOOTER])
+HELP_TEXT = "\n".join(["Commands:", *help_command_lines(), _HELP_FOOTER])
 
 
 class ChatInterface:
@@ -256,16 +257,15 @@ class ChatInterface:
             roots = ", ".join(str(root) for root in self.skills.roots)
             self.presenter.print(f"Searched: {roots}")
             return
-        active_name = self._active_skill_name()
+        active = (
+            self.orchestrator.active_skill(self.session)
+            if self.session is not None
+            else None
+        )
+        active_name = active.name if active is not None else None
         for skill in skills:
             label = f"{skill.name} (active)" if skill.name == active_name else skill.name
             self.presenter.print_skill(label, skill.description)
-
-    def _active_skill_name(self) -> str | None:
-        if self.session is None:
-            return None
-        active = self.orchestrator.active_skill(self.session)
-        return active.name if active is not None else None
 
     def _load_skill(self, name: str) -> Skill | None:
         assert self.skills is not None and self.session is not None
@@ -293,11 +293,35 @@ class ChatInterface:
         self.presenter.print(f'Skill "{skill.name}" loaded from {skill.directory}')
         self.presenter.print(
             f"{ACTIVE_SKILL_HEADER} {skill.name} "
-            "(binding until another skill is loaded or /clear)"
+            "(binding until another skill is loaded or /unload-skill)"
         )
         self._update_status()
         self._start_skill_execution(skill)
         return skill
+
+    def _handle_unload_skill(self, argument: str) -> None:
+        assert self.session is not None
+        if argument:
+            self.presenter.print("Usage: /unload-skill")
+            return
+        skill = self.orchestrator.active_skill(self.session)
+        if skill is None:
+            self.presenter.print("No active skill to unload.")
+            return
+        try:
+            self.repository.append_event(
+                self.session,
+                SKILL_UNLOADED_EVENT,
+                {"name": skill.name, "path": str(skill.path)},
+            )
+        except SessionStorageError as exc:
+            self.presenter.print(f"Error: {exc}")
+            return
+        self.presenter.print(
+            f'Skill "{skill.name}" is no longer binding. '
+            "Use /skills to see the current state."
+        )
+        self._update_status()
 
     def _start_skill_execution(self, skill: Skill) -> None:
         objective = SKILL_EXECUTION_PROMPT.format(name=skill.name)
@@ -320,6 +344,8 @@ class ChatInterface:
             self._handle_skills(argument.strip())
         elif command == "/load-skill":
             self._handle_load_skill(argument.strip())
+        elif command == "/unload-skill":
+            self._handle_unload_skill(argument.strip())
         elif command == "/tools":
             self._handle_tools(argument.strip())
         elif command == "/compact":
@@ -572,11 +598,7 @@ class ChatInterface:
                 ),
                 "",
             )
-            print_final = getattr(self.presenter, "print_final", None)
-            if callable(print_final):
-                print_final(response)
-            else:
-                self.presenter.print(response)
+            self.presenter.print_final(response)
             usage = self.session.usage
             self.presenter.print(
                 f"Tokens: {usage.total_tokens}; {format_token_split(usage)}"

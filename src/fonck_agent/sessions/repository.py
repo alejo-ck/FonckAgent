@@ -3,14 +3,12 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from fonck_agent.models.base import ChatMessage, TokenUsage, ToolCall
-from fonck_agent.sessions.models import Session, SessionEvent, SessionStatus, utc_now
+from fonck_agent.sessions.models import Session, SessionEvent, utc_now
 
-SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 1
 
 
 class SessionStorageError(RuntimeError):
@@ -93,7 +91,7 @@ class SQLiteSessionRepository:
             self.database_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with self._connection() as connection:
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
-                if version > SCHEMA_VERSION:
+                if version > _SCHEMA_VERSION:
                     raise SessionStorageError(f"Unsupported session schema version: {version}")
                 connection.executescript(
                     """
@@ -119,7 +117,7 @@ class SQLiteSessionRepository:
                     ON session_events(session_id, id);
                     """
                 )
-                connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
             os.chmod(self.database_path, 0o600)
         except (OSError, sqlite3.Error) as exc:
             raise SessionStorageError("Cannot initialize SQLite session storage") from exc
@@ -166,47 +164,29 @@ class SQLiteSessionRepository:
                 session.created_at,
                 session.updated_at,
                 json.dumps(session.objectives, ensure_ascii=False),
-                json.dumps([_message_to_dict(message) for message in session.messages]),
-                json.dumps(asdict(session.usage)),
+                json.dumps(
+                    [message.model_dump() for message in session.messages],
+                    ensure_ascii=False,
+                ),
+                session.usage.model_dump_json(),
             ),
         )
 
 
-def _message_to_dict(message: ChatMessage) -> dict[str, Any]:
-    return {
-        "role": message.role,
-        "content": message.content,
-        "tool_call_id": message.tool_call_id,
-        "tool_calls": [asdict(call) for call in message.tool_calls],
-    }
-
-
-def _message_from_dict(payload: dict[str, Any]) -> ChatMessage:
-    return ChatMessage(
-        role=payload["role"],
-        content=payload.get("content"),
-        tool_call_id=payload.get("tool_call_id"),
-        tool_calls=tuple(
-            ToolCall(id=call["id"], name=call["name"], arguments=call["arguments"])
-            for call in payload.get("tool_calls", [])
-        ),
-    )
-
-
 def _session_from_row(row: sqlite3.Row) -> Session:
     try:
-        return Session(
-            id=row["id"],
-            workspace=Path(row["workspace"]),
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-            status=SessionStatus(row["status"]),
-            next_action=row["next_action"],
-            objectives=json.loads(row["objectives_json"]),
-            messages=[
-                _message_from_dict(message) for message in json.loads(row["messages_json"])
-            ],
-            usage=TokenUsage(**json.loads(row["usage_json"])),
+        return Session.model_validate(
+            {
+                "id": row["id"],
+                "workspace": row["workspace"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "status": row["status"],
+                "next_action": row["next_action"],
+                "objectives": json.loads(row["objectives_json"]),
+                "messages": json.loads(row["messages_json"]),
+                "usage": json.loads(row["usage_json"]),
+            }
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise SessionStorageError("Stored session data is invalid") from exc
@@ -214,12 +194,14 @@ def _session_from_row(row: sqlite3.Row) -> Session:
 
 def _event_from_row(row: sqlite3.Row) -> SessionEvent:
     try:
-        return SessionEvent(
-            session_id=row["session_id"],
-            kind=row["kind"],
-            payload=json.loads(row["payload_json"]),
-            created_at=row["created_at"],
-            sequence=row["id"],
+        return SessionEvent.model_validate(
+            {
+                "session_id": row["session_id"],
+                "kind": row["kind"],
+                "payload": json.loads(row["payload_json"]),
+                "created_at": row["created_at"],
+                "sequence": row["id"],
+            }
         )
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError) as exc:
         raise SessionStorageError("Stored session event data is invalid") from exc
