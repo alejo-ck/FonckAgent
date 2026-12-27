@@ -329,40 +329,39 @@ def _load_file_config(config_file: Path) -> FileConfig:
                 data = tomllib.load(stream)
         except (OSError, tomllib.TOMLDecodeError) as exc:
             raise ConfigurationError(f"Cannot read configuration: {config_file}") from exc
-    document = {
-        "trusted_roots": data.get("trusted_roots", [_DEFAULT_TRUSTED_ROOT]),
-        "request_timeout_seconds": data.get(
-            "request_timeout_seconds", _DEFAULT_REQUEST_TIMEOUT_SECONDS
-        ),
-        "max_retries": data.get("max_retries", _DEFAULT_MAX_RETRIES),
-        "max_iterations": data.get("max_iterations", DEFAULT_MAX_ITERATIONS),
-        "loop_repetition_limit": data.get(
-            "loop_repetition_limit", DEFAULT_LOOP_REPETITION_LIMIT
-        ),
-        "shell_timeout_seconds": data.get(
-            "shell_timeout_seconds", _DEFAULT_SHELL_TIMEOUT_SECONDS
-        ),
-        "shell_output_limit_bytes": data.get(
-            "shell_output_limit_bytes", _DEFAULT_SHELL_OUTPUT_LIMIT_BYTES
-        ),
-        "context_limit_tokens": data.get(
-            "context_limit_tokens", DEFAULT_CONTEXT_LIMIT_TOKENS
-        ),
-        "auto_compaction": data.get("auto_compaction", DEFAULT_AUTO_COMPACTION),
-        "compaction_threshold_percent": data.get(
-            "compaction_threshold_percent", DEFAULT_COMPACTION_THRESHOLD_PERCENT
-        ),
-        "compaction_keep_recent_messages": data.get(
-            "compaction_keep_recent_messages",
-            DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES,
-        ),
-        "auto_update": data.get("auto_update", _DEFAULT_AUTO_UPDATE),
-        "self_update_timeout_seconds": data.get(
-            "self_update_timeout_seconds", DEFAULT_SELF_UPDATE_TIMEOUT_SECONDS
-        ),
-    }
     try:
-        return FileConfig.model_validate(document)
+        return FileConfig(
+            trusted_roots=data.get("trusted_roots", [_DEFAULT_TRUSTED_ROOT]),
+            request_timeout_seconds=data.get(
+                "request_timeout_seconds", _DEFAULT_REQUEST_TIMEOUT_SECONDS
+            ),
+            max_retries=data.get("max_retries", _DEFAULT_MAX_RETRIES),
+            max_iterations=data.get("max_iterations", DEFAULT_MAX_ITERATIONS),
+            loop_repetition_limit=data.get(
+                "loop_repetition_limit", DEFAULT_LOOP_REPETITION_LIMIT
+            ),
+            shell_timeout_seconds=data.get(
+                "shell_timeout_seconds", _DEFAULT_SHELL_TIMEOUT_SECONDS
+            ),
+            shell_output_limit_bytes=data.get(
+                "shell_output_limit_bytes", _DEFAULT_SHELL_OUTPUT_LIMIT_BYTES
+            ),
+            context_limit_tokens=data.get(
+                "context_limit_tokens", DEFAULT_CONTEXT_LIMIT_TOKENS
+            ),
+            auto_compaction=data.get("auto_compaction", DEFAULT_AUTO_COMPACTION),
+            compaction_threshold_percent=data.get(
+                "compaction_threshold_percent", DEFAULT_COMPACTION_THRESHOLD_PERCENT
+            ),
+            compaction_keep_recent_messages=data.get(
+                "compaction_keep_recent_messages",
+                DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES,
+            ),
+            auto_update=data.get("auto_update", _DEFAULT_AUTO_UPDATE),
+            self_update_timeout_seconds=data.get(
+                "self_update_timeout_seconds", DEFAULT_SELF_UPDATE_TIMEOUT_SECONDS
+            ),
+        )
     except ValidationError as exc:
         raise _configuration_error(exc) from exc
 

@@ -118,9 +118,7 @@ def _parse_tool_call(call: Any) -> ToolCall:
     if not isinstance(arguments, dict):
         raise ModelProviderError("DeepSeek tool arguments must be a JSON object")
     try:
-        return ToolCall.model_validate(
-            {"id": call.id, "name": call.function.name, "arguments": arguments}
-        )
+        return ToolCall(id=call.id, name=call.function.name, arguments=arguments)
     except ValidationError as exc:
         raise ModelProviderError("DeepSeek returned an invalid tool call") from exc
 

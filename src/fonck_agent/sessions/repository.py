@@ -175,18 +175,16 @@ class SQLiteSessionRepository:
 
 def _session_from_row(row: sqlite3.Row) -> Session:
     try:
-        return Session.model_validate(
-            {
-                "id": row["id"],
-                "workspace": row["workspace"],
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-                "status": row["status"],
-                "next_action": row["next_action"],
-                "objectives": json.loads(row["objectives_json"]),
-                "messages": json.loads(row["messages_json"]),
-                "usage": json.loads(row["usage_json"]),
-            }
+        return Session(
+            id=row["id"],
+            workspace=row["workspace"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            status=row["status"],
+            next_action=row["next_action"],
+            objectives=json.loads(row["objectives_json"]),
+            messages=json.loads(row["messages_json"]),
+            usage=json.loads(row["usage_json"]),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise SessionStorageError("Stored session data is invalid") from exc
@@ -194,14 +192,12 @@ def _session_from_row(row: sqlite3.Row) -> Session:
 
 def _event_from_row(row: sqlite3.Row) -> SessionEvent:
     try:
-        return SessionEvent.model_validate(
-            {
-                "session_id": row["session_id"],
-                "kind": row["kind"],
-                "payload": json.loads(row["payload_json"]),
-                "created_at": row["created_at"],
-                "sequence": row["id"],
-            }
+        return SessionEvent(
+            session_id=row["session_id"],
+            kind=row["kind"],
+            payload=json.loads(row["payload_json"]),
+            created_at=row["created_at"],
+            sequence=row["id"],
         )
     except (json.JSONDecodeError, ValueError) as exc:
         raise SessionStorageError("Stored session event data is invalid") from exc
