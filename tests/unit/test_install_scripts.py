@@ -350,3 +350,48 @@ def test_install_rejects_ssh_combined_with_from(tmp_path: Path) -> None:
     assert result.returncode == 2, output
     assert "--ssh cannot be combined with --from" in output
     assert "tool install" not in _install_log(tmp_path)
+
+
+def test_install_with_browser_adds_the_browser_packages(tmp_path: Path) -> None:
+    env, bin_dir = _stub_install_env(tmp_path)
+
+    result = _run(
+        REPO_ROOT / "scripts" / "install.sh",
+        ["--with-browser"],
+        env=env,
+        cwd=tmp_path,
+    )
+
+    output = result.stdout + result.stderr
+    log = _install_log(tmp_path)
+    assert result.returncode == 0, output
+    assert (
+        "tool install --force --with playwright --with protego --with httpx "
+        "git+https://github.com/alejo-ck/FonckAgent" in log
+    )
+    assert "playwright install chromium" in log
+    assert f"ok: {bin_dir}/fonck tools" in output
+
+
+def test_install_without_the_browser_flag_skips_playwright(tmp_path: Path) -> None:
+    env, bin_dir = _stub_install_env(tmp_path)
+
+    result = _run(REPO_ROOT / "scripts" / "install.sh", [], env=env, cwd=tmp_path)
+
+    output = result.stdout + result.stderr
+    log = _install_log(tmp_path)
+    assert result.returncode == 0, output
+    assert "--with playwright" not in log
+    assert "playwright install chromium" not in log
+    assert f"ok: {bin_dir}/fonck tools" not in output
+
+
+def test_install_usage_documents_the_browser_flag(tmp_path: Path) -> None:
+    env, _ = _stub_install_env(tmp_path)
+
+    result = _run(REPO_ROOT / "scripts" / "install.sh", ["--help"], env=env, cwd=tmp_path)
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "--with-browser" in output
+    assert "tool install" not in _install_log(tmp_path)

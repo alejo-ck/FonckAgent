@@ -28,6 +28,13 @@ DEFAULT_COMPACTION_THRESHOLD_PERCENT = 80
 DEFAULT_COMPACTION_KEEP_RECENT_MESSAGES = 4
 _DEFAULT_AUTO_UPDATE = True
 DEFAULT_SELF_UPDATE_TIMEOUT_SECONDS = 30.0
+DEFAULT_BROWSER_HEADLESS = True
+_DEFAULT_BROWSER_TIMEOUT_SECONDS = 30.0
+_DEFAULT_BROWSER_OUTPUT_LIMIT_CHARS = 20_000
+DEFAULT_BROWSER_CRAWL_MAX_PAGES = 5
+_DEFAULT_BROWSER_CRAWL_DELAY_SECONDS = 1.0
+DEFAULT_BROWSER_RESPECT_ROBOTS = True
+_DEFAULT_BROWSER_LOGIN_TIMEOUT_SECONDS = 120.0
 
 
 class ConfigurationError(ValueError):
@@ -46,6 +53,24 @@ def _positive_float(value: object, info: ValidationInfo) -> float:
         raise ConfigurationError(f"{name} must be a number")
     if value <= 0:
         raise ConfigurationError(f"{name} must be greater than zero")
+    return float(value)
+
+
+def _host_list(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(host, str) for host in value):
+        raise ConfigurationError("browser_trusted_hosts must be an array of host strings")
+    hosts = tuple(host.strip().lower() for host in value)
+    if any(not host for host in hosts):
+        raise ConfigurationError("browser_trusted_hosts must not contain empty hosts")
+    return hosts
+
+
+def _nonnegative_float(value: object, info: ValidationInfo) -> float:
+    name = info.field_name
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigurationError(f"{name} must be a number")
+    if value < 0:
+        raise ConfigurationError(f"{name} must not be negative")
     return float(value)
 
 
@@ -164,6 +189,14 @@ class Settings(BaseModel):
     auto_compaction: bool
     compaction_threshold_percent: int
     compaction_keep_recent_messages: int
+    browser_headless: bool
+    browser_timeout_seconds: float
+    browser_output_limit_chars: int
+    browser_trusted_hosts: tuple[str, ...]
+    browser_crawl_max_pages: int
+    browser_crawl_delay_seconds: float
+    browser_respect_robots: bool
+    browser_login_timeout_seconds: float
 
     @property
     def database_path(self) -> Path:
@@ -190,6 +223,14 @@ class FileConfig(BaseModel):
     compaction_keep_recent_messages: Annotated[int, BeforeValidator(_positive_int)]
     auto_update: Annotated[bool, BeforeValidator(_boolean)]
     self_update_timeout_seconds: Annotated[float, BeforeValidator(_positive_float)]
+    browser_headless: Annotated[bool, BeforeValidator(_boolean)]
+    browser_timeout_seconds: Annotated[float, BeforeValidator(_positive_float)]
+    browser_output_limit_chars: Annotated[int, BeforeValidator(_positive_int)]
+    browser_trusted_hosts: Annotated[tuple[str, ...], BeforeValidator(_host_list)]
+    browser_crawl_max_pages: Annotated[int, BeforeValidator(_positive_int)]
+    browser_crawl_delay_seconds: Annotated[float, BeforeValidator(_nonnegative_float)]
+    browser_respect_robots: Annotated[bool, BeforeValidator(_boolean)]
+    browser_login_timeout_seconds: Annotated[float, BeforeValidator(_positive_float)]
 
 
 def default_data_dir() -> Path:
@@ -241,6 +282,14 @@ def load_settings(
         auto_compaction=file_config.auto_compaction,
         compaction_threshold_percent=file_config.compaction_threshold_percent,
         compaction_keep_recent_messages=file_config.compaction_keep_recent_messages,
+        browser_headless=file_config.browser_headless,
+        browser_timeout_seconds=file_config.browser_timeout_seconds,
+        browser_output_limit_chars=file_config.browser_output_limit_chars,
+        browser_trusted_hosts=file_config.browser_trusted_hosts,
+        browser_crawl_max_pages=file_config.browser_crawl_max_pages,
+        browser_crawl_delay_seconds=file_config.browser_crawl_delay_seconds,
+        browser_respect_robots=file_config.browser_respect_robots,
+        browser_login_timeout_seconds=file_config.browser_login_timeout_seconds,
     )
 
 
@@ -360,6 +409,26 @@ def _load_file_config(config_file: Path) -> FileConfig:
             auto_update=data.get("auto_update", _DEFAULT_AUTO_UPDATE),
             self_update_timeout_seconds=data.get(
                 "self_update_timeout_seconds", DEFAULT_SELF_UPDATE_TIMEOUT_SECONDS
+            ),
+            browser_headless=data.get("browser_headless", DEFAULT_BROWSER_HEADLESS),
+            browser_timeout_seconds=data.get(
+                "browser_timeout_seconds", _DEFAULT_BROWSER_TIMEOUT_SECONDS
+            ),
+            browser_output_limit_chars=data.get(
+                "browser_output_limit_chars", _DEFAULT_BROWSER_OUTPUT_LIMIT_CHARS
+            ),
+            browser_trusted_hosts=data.get("browser_trusted_hosts", []),
+            browser_crawl_max_pages=data.get(
+                "browser_crawl_max_pages", DEFAULT_BROWSER_CRAWL_MAX_PAGES
+            ),
+            browser_crawl_delay_seconds=data.get(
+                "browser_crawl_delay_seconds", _DEFAULT_BROWSER_CRAWL_DELAY_SECONDS
+            ),
+            browser_respect_robots=data.get(
+                "browser_respect_robots", DEFAULT_BROWSER_RESPECT_ROBOTS
+            ),
+            browser_login_timeout_seconds=data.get(
+                "browser_login_timeout_seconds", _DEFAULT_BROWSER_LOGIN_TIMEOUT_SECONDS
             ),
         )
     except ValidationError as exc:

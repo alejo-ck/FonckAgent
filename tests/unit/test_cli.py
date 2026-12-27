@@ -382,10 +382,12 @@ def test_build_tools_registers_built_ins_before_user_tools(
 
     registry = cli.build_tools(settings)
 
-    assert registry.names() == ("shell", "load_skill", "aaa")
+    assert registry.names() == ("shell", "load_skill", "browser", "crawl", "aaa")
     assert registry.sources() == {
         "shell": "built-in",
         "load_skill": "built-in",
+        "browser": "built-in",
+        "crawl": "built-in",
         "aaa": "user:aaa.py",
     }
 
@@ -425,5 +427,65 @@ def test_tools_command_lists_built_in_and_user_tools(
     assert "Skipping user tool" in result.output
     assert any(line.startswith("shell") and "built-in" in line for line in lines)
     assert any(line.startswith("load_skill") and "built-in" in line for line in lines)
+    assert any(line.startswith("browser") and "built-in" in line for line in lines)
+    assert any(line.startswith("crawl") and "built-in" in line for line in lines)
     assert any(line.startswith("echo") and "user:echo.py" in line for line in lines)
     assert not any("(disabled)" in line for line in lines)
+
+
+
+class _FakeChromium:
+    """Stands in for PlaywrightBackend so a test can watch it being built and closed."""
+
+    def __init__(self, **kwargs: object) -> None:
+        self.kwargs = kwargs
+        self.closed = 0
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def test_built_in_browser_tools_start_no_browser_until_they_are_called(
+    data_dir: Path,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_llm_config(data_dir)
+    built: list[_FakeChromium] = []
+
+    def build(**kwargs: object) -> _FakeChromium:
+        backend = _FakeChromium(**kwargs)
+        built.append(backend)
+        return backend
+
+    monkeypatch.setattr(cli, "PlaywrightBackend", build)
+    settings = cli.load_settings(workspace=workspace, require_api_key=False)
+
+    registry = cli.build_tools(settings)
+    registry.close()
+    registry.close()
+
+    assert registry.names() == ("shell", "load_skill", "browser", "crawl")
+    assert built == []
+
+
+def test_browser_tools_close_their_browser_once(
+    data_dir: Path,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_llm_config(data_dir)
+    built: list[_FakeChromium] = []
+    monkeypatch.setattr(cli, "PlaywrightBackend", lambda **kwargs: built.append(_FakeChromium(**kwargs)) or built[-1])
+    settings = cli.load_settings(workspace=workspace, require_api_key=False)
+    registry = cli.build_tools(settings)
+    browser_tool = registry.get("browser")
+
+    assert browser_tool is not None
+    backend = browser_tool.started_backend()
+    registry.close()
+    registry.close()
+
+    assert built == [backend]
+    assert backend.kwargs == {"headless": settings.browser_headless}
+    assert backend.closed == 1

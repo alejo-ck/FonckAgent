@@ -37,6 +37,13 @@ class ToolRegistry:
         entry = self._entries.get(name)
         return entry.tool if entry is not None else None
 
+    def close(self) -> None:
+        """Shut down every tool that holds a resource (a browser process), once each."""
+        for entry in self._entries.values():
+            closer = getattr(entry.tool, "close", None)
+            if callable(closer):
+                closer()
+
     def definitions(self) -> tuple[ToolDefinition, ...]:
         return tuple(entry.tool.definition for entry in self._entries.values())
 

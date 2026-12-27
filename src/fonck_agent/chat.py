@@ -128,6 +128,7 @@ class ChatInterface:
             if self.session is not None:
                 self.repository.save_session(self.session)
         finally:
+            self.orchestrator.tools.close()
             self.presenter.close()
             if self.session is not None:
                 self.presenter.print(f"Session: {self.session.id}")

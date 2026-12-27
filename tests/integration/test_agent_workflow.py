@@ -4,7 +4,14 @@ import shlex
 import sys
 from pathlib import Path
 
-from support import shell_tools
+import pytest
+from support import (
+    FakeBrowserBackend,
+    FakePage,
+    browser_tools,
+    make_settings,
+    shell_tools,
+)
 
 import fonck_agent
 from fonck_agent.chat import SKILL_EXECUTION_PROMPT, ChatInterface, scripted_input
@@ -525,3 +532,135 @@ def test_user_tool_in_data_dir_runs_through_the_loop(
     assert session.objectives == ["Use the echo tool"]
     assert session.status is SessionStatus.COMPLETED
     assert session.next_action == "completed"
+
+
+_PAGE_URL = "https://example.com/"
+_DISALLOW_ALL_ROBOTS = "User-agent: *\nDisallow: /\n"
+
+
+def _browser_call(call_id: str, tool: str) -> ModelResponse:
+    arguments = (
+        {"action": "open", "url": _PAGE_URL} if tool == "browser" else {"url": _PAGE_URL}
+    )
+    return ModelResponse(
+        tool_calls=(ToolCall(id=call_id, name=tool, arguments=arguments),)
+    )
+
+
+def _example_backend() -> FakeBrowserBackend:
+    return FakeBrowserBackend(
+        pages={_PAGE_URL: FakePage(title="Example Domain", body="Example body text")}
+    )
+
+
+def _tool_messages(model: FakeModelAdapter) -> str:
+    messages = [message for message in model.requests[-1][0] if message.role == "tool"]
+    return messages[-1].content
+
+
+@pytest.mark.parametrize("tool", ["browser", "crawl"])
+def test_browser_tools_deliver_page_content_to_the_model(
+    tool: str,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    backend = _example_backend()
+    settings = make_settings(workspace, browser_trusted_hosts=("example.com",))
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    model = FakeModelAdapter(
+        [
+            _browser_call("call-1", tool),
+            ModelResponse(content="The page says: Example body text"),
+        ]
+    )
+    orchestrator = AgentOrchestrator(
+        model=model,
+        repository=repository,
+        tools=browser_tools(workspace, settings=settings, backend=backend),
+    )
+
+    orchestrator.run(session, f"Use {tool} on {_PAGE_URL}")
+
+    assert "Example body text" in _tool_messages(model)
+    assert backend.opened == [_PAGE_URL]
+    kinds = [event.kind for event in session.events]
+    assert f"{tool}.result" in kinds
+    assert session.status is SessionStatus.COMPLETED
+
+
+@pytest.mark.parametrize("tool", ["browser", "crawl"])
+def test_browser_tools_refuse_a_robots_disallowed_url(
+    tool: str,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    backend = _example_backend()
+    settings = make_settings(workspace, browser_trusted_hosts=("example.com",))
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    model = FakeModelAdapter(
+        [
+            _browser_call("call-1", tool),
+            ModelResponse(content="That page is off limits."),
+        ]
+    )
+    orchestrator = AgentOrchestrator(
+        model=model,
+        repository=repository,
+        tools=browser_tools(
+            workspace,
+            settings=settings,
+            backend=backend,
+            robots_text=_DISALLOW_ALL_ROBOTS,
+        ),
+    )
+
+    orchestrator.run(session, f"Use {tool} on {_PAGE_URL}")
+
+    content = _tool_messages(model)
+    assert "robots" in content
+    assert "Example body text" not in content
+    assert backend.opened == []
+    assert session.status is SessionStatus.COMPLETED
+
+
+@pytest.mark.parametrize("tool", ["browser", "crawl"])
+def test_untrusted_host_pauses_for_approval_and_resumes(
+    tool: str,
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    backend = _example_backend()
+    settings = make_settings(workspace)
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    model = FakeModelAdapter(
+        [
+            _browser_call("call-1", tool),
+            ModelResponse(content="The page says: Example body text"),
+        ]
+    )
+    orchestrator = AgentOrchestrator(
+        model=model,
+        repository=repository,
+        tools=browser_tools(workspace, settings=settings, backend=backend),
+    )
+
+    paused = orchestrator.run(session, f"Use {tool} on {_PAGE_URL}")
+
+    assert paused.next_action == "approval:call-1"
+    assert backend.opened == []
+
+    restored = repository.get_session(session.id)
+    resumed_model = FakeModelAdapter([ModelResponse(content="Approved and read.")])
+    resumed = AgentOrchestrator(
+        model=resumed_model,
+        repository=repository,
+        tools=browser_tools(workspace, settings=settings, backend=backend),
+    )
+    resumed.run(restored, approval_handler=lambda request: True)
+
+    assert "Example body text" in _tool_messages(resumed_model)
+    assert restored.status is SessionStatus.COMPLETED
+    assert f"{tool}.result" in [event.kind for event in restored.events]
