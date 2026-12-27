@@ -2,6 +2,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from support import shell_tools
 
 import fonck_agent
 from fonck_agent.chat import SKILL_EXECUTION_PROMPT, ChatInterface, scripted_input
@@ -15,11 +16,9 @@ from fonck_agent.models.base import (
 )
 from fonck_agent.models.fake import FakeModelAdapter
 from fonck_agent.orchestrator import AgentOrchestrator
-from fonck_agent.policy import TrustedRootPolicy
 from fonck_agent.sessions.repository import SessionStorageError, SQLiteSessionRepository
 from fonck_agent.skills import SkillRegistry
 from fonck_agent.terminal import ConsoleAction
-from fonck_agent.tools.shell import ShellTool
 from fonck_agent.ui import StatusSnapshot
 
 
@@ -46,7 +45,7 @@ def _interface(
     orchestrator = AgentOrchestrator(
         model=FakeModelAdapter(responses),
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((trusted_root,))),
+        tools=shell_tools(trusted_root, skills=skills),
         skills=skills,
     )
     chat = ChatInterface(
@@ -122,7 +121,7 @@ def test_in_chat_resume_continues_interrupted_tool_state(
     pauser = AgentOrchestrator(
         model=FakeModelAdapter([ModelResponse(tool_calls=(call,))]),
         repository=repository,
-        shell=ShellTool(TrustedRootPolicy((data_dir,))),
+        tools=shell_tools(data_dir),
     )
     pauser.run(pending, "Pause for approval")
     chat, output = _interface(
@@ -203,7 +202,7 @@ def test_final_response_uses_presenter_final_hook(
         orchestrator=AgentOrchestrator(
             model=FakeModelAdapter([ModelResponse(content="Task done")]),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
         ),
         input_fn=scripted_input(iter(["Do the task", "/exit"])),
         presenter=FinalRecordingPresenter(),
@@ -265,7 +264,7 @@ def test_tool_activity_is_styled_and_its_output_lands_in_a_box(
         orchestrator=AgentOrchestrator(
             model=FakeModelAdapter(responses),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
         ),
         input_fn=scripted_input(iter(["Print hi", "/exit"])),
         presenter=BoxPresenter(),
@@ -339,7 +338,7 @@ def test_a_multiline_command_becomes_a_block_instead_of_transcript_rows(
                 ]
             ),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
         ),
         input_fn=scripted_input(iter(["Write notes", "/exit"])),
         presenter=BoxPresenter(),
@@ -406,7 +405,7 @@ def test_prompt_suspends_presenter_while_reading_input(
         orchestrator=AgentOrchestrator(
             model=FakeModelAdapter([ModelResponse(content="Done")]),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
         ),
         input_fn=input_fn,
         presenter=RecordingPresenter(),
@@ -438,7 +437,7 @@ def test_provider_error_is_displayed_without_credentials(
         orchestrator=AgentOrchestrator(
             model=BrokenAdapter(),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
         ),
         input_fn=scripted_input(iter(["Test failure", "/exit"])),
         output=output.append,
@@ -463,7 +462,7 @@ def test_storage_error_is_displayed(data_dir: Path, workspace: Path) -> None:
         orchestrator=AgentOrchestrator(
             model=FakeModelAdapter([ModelResponse(content="Unused")]),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
         ),
         input_fn=scripted_input(iter(["Test storage", "/exit"])),
         output=output.append,
@@ -619,7 +618,7 @@ def test_clear_storage_failure_keeps_current_session(
                 [ModelResponse(content="First done"), ModelResponse(content="Second done")]
             ),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
         ),
         input_fn=guarded_input,
         output=output.append,
@@ -748,7 +747,7 @@ def test_load_skill_command_prompts_for_numbered_skill(
         orchestrator=AgentOrchestrator(
             model=adapter,
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace, skills=registry),
             skills=registry,
         ),
         input_fn=recording_input,
@@ -921,7 +920,7 @@ def test_compact_command_summarizes_and_records_event(
         orchestrator=AgentOrchestrator(
             model=adapter,
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
             compaction_keep_recent_messages=1,
         ),
         input_fn=scripted_input(iter(["First objective", "/compact", "/exit"])),
@@ -991,7 +990,7 @@ def test_compact_command_errors_leave_session_unchanged(
         orchestrator=AgentOrchestrator(
             model=model,
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
             compaction_keep_recent_messages=1,
         ),
         input_fn=scripted_input(iter(["/compact", "/exit"])),
@@ -1031,7 +1030,7 @@ def test_auto_compaction_renders_progress_and_status_updates(
         orchestrator=AgentOrchestrator(
             model=adapter,
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
             context_limit_tokens=100,
             compaction_threshold_percent=50,
             compaction_keep_recent_messages=2,
@@ -1246,7 +1245,7 @@ def _interactive_chat(
         orchestrator=AgentOrchestrator(
             model=adapter,
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((trusted_root,))),
+            tools=shell_tools(trusted_root),
         ),
         interactive_console=console,
     )
@@ -1405,7 +1404,7 @@ def test_interactive_load_skill_uses_selector(
         orchestrator=AgentOrchestrator(
             model=FakeModelAdapter([ModelResponse(content="Skill started")]),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace, skills=registry),
             skills=registry,
         ),
         interactive_console=console,
@@ -1449,7 +1448,7 @@ def test_interactive_load_skill_selector_cancel(
         orchestrator=AgentOrchestrator(
             model=FakeModelAdapter([]),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace, skills=registry),
             skills=registry,
         ),
         interactive_console=console,
@@ -1503,7 +1502,7 @@ def test_interactive_skill_objective_starts_and_queues_typed_prompts(
         orchestrator=AgentOrchestrator(
             model=adapter,
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace, skills=registry),
             skills=registry,
         ),
         interactive_console=console,
@@ -1542,7 +1541,7 @@ def test_interactive_approval_is_routed_through_console(data_dir: Path) -> None:
         orchestrator=AgentOrchestrator(
             model=adapter,
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((data_dir / "trusted",))),
+            tools=shell_tools(data_dir / "trusted"),
         ),
         interactive_console=console,
     )
@@ -1608,7 +1607,7 @@ def test_status_snapshots_carry_the_step_the_agent_is_on(
                 ]
             ),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
         ),
         input_fn=scripted_input(iter(["Do the task", "/exit"])),
         presenter=SnapshotPresenter(),
@@ -1667,7 +1666,7 @@ def test_a_failing_model_step_does_not_stay_on_screen(
         orchestrator=AgentOrchestrator(
             model=BrokenAdapter(),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
         ),
         input_fn=scripted_input(iter(["Do the task", "/exit"])),
         presenter=StepPresenter(),
@@ -1691,7 +1690,7 @@ def test_interactive_console_receives_the_shared_command_catalogue(
         orchestrator=AgentOrchestrator(
             model=FakeModelAdapter([]),
             repository=repository,
-            shell=ShellTool(TrustedRootPolicy((workspace,))),
+            tools=shell_tools(workspace),
         ),
         interactive_console=console,
     )
@@ -1699,3 +1698,21 @@ def test_interactive_console_receives_the_shared_command_catalogue(
     chat.run(session)
 
     assert console.commands == COMMANDS
+
+
+def test_tools_command_prints_the_same_rows_as_the_cli(
+    data_dir: Path,
+    workspace: Path,
+) -> None:
+    repository = SQLiteSessionRepository(data_dir / "sessions.db")
+    session = repository.create_session(workspace)
+    chat, output = _interface(
+        repository, workspace, [], ["/tools", "/tools extra", "/exit"]
+    )
+
+    chat.run(session)
+
+    shell_row = next(line for line in output if line.startswith("shell"))
+    assert "built-in" in shell_row
+    assert "Run any shell command" in shell_row
+    assert "Usage: /tools" in output

@@ -90,6 +90,10 @@ class Settings:
     def database_path(self) -> Path:
         return self.data_dir / "sessions.db"
 
+    @property
+    def tools_dir(self) -> Path:
+        return self.data_dir / "tools"
+
 
 @dataclass(frozen=True, slots=True)
 class FileConfig:

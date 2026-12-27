@@ -34,15 +34,18 @@ from fonck_agent.models.base import (
 from fonck_agent.sessions.models import Session, SessionStatus
 from fonck_agent.sessions.repository import SQLiteSessionRepository
 from fonck_agent.skills import Skill, SkillError, SkillRegistry
-from fonck_agent.tools.shell import (
-    SHELL_TOOL_DEFINITION,
-    ShellRequest,
-    ShellRequestError,
-    ShellResult,
-    ShellTool,
-    record_shell_audit,
+from fonck_agent.tools.base import (
+    ApprovalHandler,
+    Tool,
+    ToolContext,
+    ToolError,
+    ToolEvent,
+    ToolOutcome,
+    ToolProgress,
+    error_content,
 )
-from fonck_agent.tools.skills import SKILL_TOOL_DEFINITION, SkillTool
+from fonck_agent.tools.registry import ToolRegistry
+from fonck_agent.tools.schema import validate_arguments
 
 SYSTEM_PROMPT = (
     "You are FonckAgent, a general-purpose coding and task assistant. "
@@ -61,9 +64,6 @@ ACTIVE_SKILL_BLOCK = (
     "\n"
     "{body}"
 )
-ApprovalHandler = Callable[[ShellRequest], bool]
-
-
 @dataclass(frozen=True, slots=True)
 class ProgressEvent:
     phase: str
@@ -93,7 +93,7 @@ class AgentOrchestrator:
         *,
         model: ModelAdapter,
         repository: SQLiteSessionRepository,
-        shell: ShellTool,
+        tools: ToolRegistry,
         max_iterations: int = DEFAULT_MAX_ITERATIONS,
         loop_repetition_limit: int = DEFAULT_LOOP_REPETITION_LIMIT,
         context_limit_tokens: int = DEFAULT_CONTEXT_LIMIT_TOKENS,
@@ -104,7 +104,7 @@ class AgentOrchestrator:
     ) -> None:
         self.model = model
         self.repository = repository
-        self.shell = shell
+        self.tools = tools
         self.max_iterations = max_iterations
         self.loop_repetition_limit = loop_repetition_limit
         self.context_limit_tokens = context_limit_tokens
@@ -112,7 +112,6 @@ class AgentOrchestrator:
         self.compaction_threshold_percent = compaction_threshold_percent
         self.compaction_keep_recent_messages = compaction_keep_recent_messages
         self.skills = skills
-        self.skill_tool = SkillTool(skills) if skills is not None else None
         self._skill_cache: dict[str, Skill | None] = {}
 
     def run(
@@ -127,7 +126,7 @@ class AgentOrchestrator:
             return self._run(session, objective, approval_handler, progress_handler)
         except OrchestrationError:
             raise
-        except (ModelError, ShellRequestError) as exc:
+        except (ModelError, ToolError) as exc:
             self._fail(session, str(exc))
             raise OrchestrationError(str(exc)) from exc
 
@@ -312,97 +311,115 @@ class AgentOrchestrator:
             session.next_action = "model"
             self.repository.save_session(session)
             return True
-        if call.name == SHELL_TOOL_DEFINITION.name:
-            return self._advance_shell_tool(session, call, approval_handler, progress_handler)
-        if call.name == SKILL_TOOL_DEFINITION.name and self.skill_tool is not None:
-            return self._advance_skill_tool(session, call, progress_handler)
-        message = f"Unsupported tool: {call.name}"
-        self._fail(session, message)
-        raise OrchestrationError(message)
+        tool = self.tools.get(call.name)
+        if tool is None:
+            message = f"Unsupported tool: {call.name}"
+            self._fail(session, message)
+            raise OrchestrationError(message)
+        problem = validate_arguments(tool.definition.parameters, call.arguments)
+        if problem is not None:
+            invalid = ToolOutcome(
+                content=error_content(problem),
+                message="invalid arguments",
+            )
+            return self._answer_tool(session, call, invalid, progress_handler)
+        return self._run_tool(session, call, tool, approval_handler, progress_handler)
 
-    def _advance_shell_tool(
+    def _run_tool(
         self,
         session: Session,
         call: ToolCall,
+        tool: Tool,
+        approval_handler: ApprovalHandler | None,
+        progress_handler: ProgressHandler | None,
+        *,
+        approved: bool | None = None,
+    ) -> bool:
+        context = self._tool_context(session, progress_handler, approved=approved)
+        outcome = tool.execute(call, context)
+        if outcome.needs_approval and approved is None:
+            return self._await_approval(
+                session, call, tool, outcome, approval_handler, progress_handler
+            )
+        return self._answer_tool(session, call, outcome, progress_handler)
+
+    def _await_approval(
+        self,
+        session: Session,
+        call: ToolCall,
+        tool: Tool,
+        outcome: ToolOutcome,
         approval_handler: ApprovalHandler | None,
         progress_handler: ProgressHandler | None,
     ) -> bool:
-        request = self.shell.create_request(call, session.workspace)
-        decision = self.shell.policy.evaluate(request.working_directory)
-        approved = True if decision.auto_approved else None
-        if not decision.auto_approved and approval_handler is not None:
-            approved = approval_handler(request)
-        self._persist_request_once(session, call, request, decision.auto_approved, approved)
-        if approved is None:
+        decision = (
+            approval_handler(outcome.approval)
+            if approval_handler is not None and outcome.approval is not None
+            else None
+        )
+        if decision is None:
+            self._append_events(session, outcome.events)
             session.next_action = f"approval:{call.id}"
             self.repository.save_session(session)
             return False
-        session.next_action = f"tool:{call.id}"
+        return self._run_tool(
+            session,
+            call,
+            tool,
+            approval_handler,
+            progress_handler,
+            approved=decision,
+        )
+
+    def _answer_tool(
+        self,
+        session: Session,
+        call: ToolCall,
+        outcome: ToolOutcome,
+        progress_handler: ProgressHandler | None,
+    ) -> bool:
+        session.messages.append(
+            ChatMessage(role="tool", content=outcome.content, tool_call_id=call.id)
+        )
+        next_call = _next_pending_tool(session)
+        session.next_action = f"tool:{next_call.id}" if next_call else "model"
+        self._append_events(session, outcome.events)
         self.repository.save_session(session)
         self._emit(
             session,
             progress_handler,
-            "tool.start",
-            message=f"running shell: {_command_preview(request.command)}",
-            output=_command_block(request.command),
-        )
-        result = self.shell.execute(request, approved=approved)
-        session.messages.append(
-            ChatMessage(
-                role="tool",
-                content=result.model_content(),
-                tool_call_id=call.id,
-            )
-        )
-        next_call = _next_pending_tool(session)
-        session.next_action = f"tool:{next_call.id}" if next_call else "model"
-        record_shell_audit(self.repository, session, request, result)
-        self._emit(
-            session,
-            progress_handler,
             "tool.finish",
-            message=f"shell finished ({_shell_outcome(result)})",
-            output=_shell_output_lines(result),
+            message=outcome.message,
+            output=outcome.output,
         )
         return True
 
-    def _advance_skill_tool(
+    def _append_events(self, session: Session, events: tuple[ToolEvent, ...]) -> None:
+        for event in events:
+            self.repository.append_event(session, event.kind, event.payload)
+
+    def _tool_context(
         self,
         session: Session,
-        call: ToolCall,
         progress_handler: ProgressHandler | None,
-    ) -> bool:
-        assert self.skill_tool is not None
-        skill_name = str(call.arguments.get("name", "")).strip()
-        self._emit(
-            session,
-            progress_handler,
-            "tool.start",
-            message=f"loading skill: {skill_name}",
-        )
-        content, skill = self.skill_tool.handle(call.arguments)
-        session.messages.append(
-            ChatMessage(role="tool", content=content, tool_call_id=call.id)
-        )
-        next_call = _next_pending_tool(session)
-        session.next_action = f"tool:{next_call.id}" if next_call else "model"
-        if skill is not None:
-            self.repository.append_event(
+        *,
+        approved: bool | None = None,
+    ) -> ToolContext:
+        def emit(event: ToolProgress) -> None:
+            self._emit(
                 session,
-                "skill.loaded",
-                {
-                    "name": skill.name,
-                    "path": str(skill.path),
-                    "tool_call_id": call.id,
-                },
+                progress_handler,
+                event.phase,
+                message=event.message,
+                output=event.output,
             )
-        else:
-            self.repository.save_session(session)
-        message = (
-            f"skill loaded: {skill.name}" if skill is not None else "skill load failed"
+
+        return ToolContext(
+            session=session,
+            workspace=session.workspace,
+            approved=approved,
+            emit=emit,
         )
-        self._emit(session, progress_handler, "tool.finish", message=message)
-        return True
 
     def active_skill(self, session: Session) -> Skill | None:
         if self.skills is None:
@@ -464,35 +481,7 @@ class AgentOrchestrator:
         return SYSTEM_PROMPT + "\n".join(lines)
 
     def _tool_definitions(self) -> tuple[ToolDefinition, ...]:
-        if self.skill_tool is None:
-            return (SHELL_TOOL_DEFINITION,)
-        return (SHELL_TOOL_DEFINITION, SKILL_TOOL_DEFINITION)
-
-    def _persist_request_once(
-        self,
-        session: Session,
-        call: ToolCall,
-        request: ShellRequest,
-        trusted: bool,
-        approved: bool | None,
-    ) -> None:
-        if any(
-            event.kind == "shell.request" and event.payload.get("tool_call_id") == call.id
-            for event in session.events
-        ):
-            return
-        session.next_action = f"approval:{call.id}"
-        self.repository.append_event(
-            session,
-            "shell.request",
-            {
-                "tool_call_id": call.id,
-                "command": request.command,
-                "working_directory": str(request.working_directory),
-                "trusted": trusted,
-                "approved": approved,
-            },
-        )
+        return self.tools.definitions()
 
     def _emit(
         self,
@@ -570,67 +559,6 @@ def _compaction_payload(result: CompactionResult) -> dict[str, object]:
         "after_tokens": result.after_tokens,
         "usage": asdict(result.usage),
     }
-
-
-def _shell_outcome(result: ShellResult) -> str:
-    status = f"exit {result.exit_code}" if result.exit_code is not None else result.status
-    return f"{status}, {result.duration_seconds:.2f}s"
-
-
-def _command_preview(command: str) -> str:
-    """One-line opener for a command, so a heredoc cannot flood the transcript.
-
-    The whole command rides along as the progress event output, which the
-    console writes as a collapsible block; the transcript row only needs the
-    first line to say what is running.
-    """
-    lines = command.splitlines()
-    head = next((line.strip() for line in lines if line.strip()), "")
-    if len(lines) < 2:
-        return head
-    return f"{head} …"
-
-
-def _command_block(command: str) -> tuple[str, ...]:
-    """Rows of the command's collapsible block, empty for a one-line command.
-
-    A command that fits in one row is already described by its progress row, so
-    it gets no block. A command that spans lines — a heredoc, chained steps —
-    is written as one collapsed header instead of flooding the transcript, and
-    the whole command is the body ``Ctrl+O`` opens.
-    """
-    lines = command.splitlines()
-    if len(lines) < 2:
-        return ()
-    return tuple(lines)
-
-
-def _shell_output_lines(result: ShellResult) -> tuple[str, ...]:
-    """Collect the console-friendly output lines of a finished shell command."""
-    lines: list[str] = []
-    if result.timed_out:
-        lines.append(f"timed out after {result.duration_seconds:.2f}s")
-    if result.error:
-        lines.append(f"error: {result.error}")
-    lines.extend(_output_stream_lines(result.stdout, result.stdout_truncated))
-    lines.extend(_output_stream_lines(result.stderr, result.stderr_truncated, prefix="! "))
-    if not lines:
-        lines.append("(no output)")
-    return tuple(lines)
-
-
-def _output_stream_lines(
-    text: str,
-    truncated: bool,
-    *,
-    prefix: str = "",
-) -> list[str]:
-    lines = [f"{prefix}{line}" if line else line for line in text.splitlines()]
-    if not lines:
-        return []
-    if truncated:
-        lines.append(f"{prefix}… output truncated")
-    return lines
 
 
 def _add_usage(current: TokenUsage, new: TokenUsage) -> TokenUsage:

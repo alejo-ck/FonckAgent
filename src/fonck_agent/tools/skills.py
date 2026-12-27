@@ -1,8 +1,9 @@
 import json
 from typing import Any
 
-from fonck_agent.models.base import ToolDefinition
+from fonck_agent.models.base import ToolCall, ToolDefinition
 from fonck_agent.skills import Skill, SkillError, SkillRegistry
+from fonck_agent.tools.base import ToolContext, ToolEvent, ToolOutcome, error_content
 
 BINDING_INSTRUCTIONS = (
     "This skill is now the active skill of this session. Its instructions are binding: "
@@ -33,11 +34,11 @@ class SkillTool:
     def handle(self, arguments: dict[str, Any]) -> tuple[str, Skill | None]:
         raw_name = arguments.get("name")
         if not isinstance(raw_name, str) or not raw_name.strip():
-            return _error_content("load_skill requires a non-empty skill name"), None
+            return error_content("load_skill requires a non-empty skill name"), None
         try:
             skill = self.registry.get(raw_name.strip())
         except SkillError as exc:
-            return _error_content(str(exc)), None
+            return error_content(str(exc)), None
         payload = {
             "name": skill.name,
             "directory": str(skill.directory),
@@ -47,5 +48,33 @@ class SkillTool:
         return json.dumps(payload, ensure_ascii=False), skill
 
 
-def _error_content(message: str) -> str:
-    return json.dumps({"error": message}, ensure_ascii=False)
+class SkillToolAdapter:
+    """The skill tool as the SDK sees it."""
+
+    def __init__(self, registry: SkillRegistry) -> None:
+        self.tool = SkillTool(registry)
+
+    @property
+    def definition(self) -> ToolDefinition:
+        return SKILL_TOOL_DEFINITION
+
+    def execute(self, call: ToolCall, context: ToolContext) -> ToolOutcome:
+        skill_name = str(call.arguments.get("name", "")).strip()
+        context.report("tool.start", message=f"loading skill: {skill_name}")
+        content, skill = self.tool.handle(call.arguments)
+        if skill is None:
+            return ToolOutcome(content=content, message="skill load failed")
+        return ToolOutcome(
+            content=content,
+            message=f"skill loaded: {skill.name}",
+            events=(
+                ToolEvent(
+                    kind="skill.loaded",
+                    payload={
+                        "name": skill.name,
+                        "path": str(skill.path),
+                        "tool_call_id": call.id,
+                    },
+                ),
+            ),
+        )

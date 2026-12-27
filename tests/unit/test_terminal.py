@@ -1,5 +1,6 @@
 import os
 import termios
+import threading
 import tty
 
 import pytest
@@ -18,7 +19,9 @@ from fonck_agent.terminal import (
     Selector,
     TerminalConsole,
     _burst_keys,
+    _PendingApproval,
 )
+from fonck_agent.tools.base import ApprovalRequest
 from fonck_agent.ui import (
     ANSI_RESET,
     FINAL_RESPONSE_ANSI,
@@ -1579,7 +1582,21 @@ def test_polling_does_not_repaint_while_the_agent_is_idle(monkeypatch) -> None:
     ("buffer", "expected"),
     [
         ("", ()),
-        ("/", ("/sessions", "/resume", "/models", "/skills", "/load-skill", "/compact", "/clear", "/help", "/exit")),
+        (
+            "/",
+            (
+                "/sessions",
+                "/resume",
+                "/models",
+                "/skills",
+                "/load-skill",
+                "/tools",
+                "/compact",
+                "/clear",
+                "/help",
+                "/exit",
+            ),
+        ),
         ("/mo", ("/models",)),
         ("/MODELS", ("/models",)),
         ("/l", ("/load-skill",)),
@@ -1604,7 +1621,7 @@ def test_completion_matches_prefixes_and_closes_on_exact_or_argumented_input(
     ("buffer", "steps", "expected_index"),
     [
         ("/", [1], 1),
-        ("/", [-1], 8),
+        ("/", [-1], 9),
         ("/", [1, 1, -1], 1),
         ("/mo", [1], 0),
         ("/zz", [1], 0),
@@ -1854,3 +1871,27 @@ def test_clearing_the_prompt_erases_the_drop_down_rows(monkeypatch) -> None:
 
     assert "/models" not in "\n".join(lines)
     assert any("fonck>" in line for line in lines)
+
+
+def test_pending_approval_prints_the_title_and_detail_lines() -> None:
+    output = _CaptureOutput()
+    console = TerminalConsole(_NoopInput(), output)
+    console._started = True
+    pending = _PendingApproval(
+        request=ApprovalRequest(
+            tool="shell",
+            title="Shell command approval",
+            details=(("Command", "rm -rf build"), ("Working directory", "/tmp/out")),
+        ),
+        event=threading.Event(),
+    )
+
+    console._begin_approval(pending)
+
+    screen = _Screen(rows=6, columns=80)
+    screen.feed(output.data)
+    lines = [line.rstrip() for line in screen.lines()]
+    assert "Shell command approval" in lines
+    assert "Command: rm -rf build" in lines
+    assert "Working directory: /tmp/out" in lines
+

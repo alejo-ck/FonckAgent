@@ -33,6 +33,7 @@ COMMANDS: tuple[Command, ...] = (
         "Select a skill and start applying it (its instructions become binding)",
         takes_arguments=True,
     ),
+    Command("/tools", "/tools", "List the tools the agent can call"),
     Command("/compact", "/compact", "Compact conversation context now"),
     Command("/clear", "/clear", "Start a new session (old session stays resumable)"),
     Command("/help", "/help", "Show this help"),
